@@ -11,6 +11,11 @@ use std::{
 };
 use tempfile::TempDir;
 
+/// For programs that cannot reach the internet.
+fn silent() -> harness_sandbox::Recorder {
+    std::sync::Arc::new(|request| panic!("{request:?} was made without a way out"))
+}
+
 /// A sandbox that uses this script instead of bubblewrap.
 fn with_script(dir: &TempDir, script: &str) -> ProcessSandbox {
     let program = dir.path().join("bwrap");
@@ -28,7 +33,7 @@ async fn assert_unavailable(sandbox: &ProcessSandbox, dir: &TempDir) {
     let mut command = Command::new("touch");
     command.args = vec![work.join("ran").display().to_string()];
     command.writes = vec![work.clone()];
-    let ran = sandbox.run(command).await;
+    let ran = sandbox.run(command, silent()).await;
     let unavailable = matches!(ran, Err(SandboxError::Unavailable { .. }));
     assert!(unavailable, "{ran:?}");
     assert!(sandbox.check().await.is_err(), "the check did not notice");
@@ -66,13 +71,13 @@ async fn a_bubblewrap_that_hangs_is_stopped() {
     let sandbox = with_script(&dir, "exec sleep 60");
     let mut command = Command::new("true");
     command.timeout = Some(Duration::from_millis(100));
-    let ran = tokio::time::timeout(Duration::from_secs(5), sandbox.run(command)).await;
+    let ran = tokio::time::timeout(Duration::from_secs(5), sandbox.run(command, silent())).await;
     assert!(ran.expect("it was not stopped").is_err());
 }
 
 async fn assert_refused(sandbox: &ProcessSandbox, command: Command) {
     let shown = format!("{command:?}");
-    let ran = sandbox.run(command).await;
+    let ran = sandbox.run(command, silent()).await;
     let refused = matches!(ran, Err(SandboxError::Refused { .. }));
     assert!(refused, "{shown}: {ran:?}");
 }
@@ -129,7 +134,7 @@ async fn a_real_key_is_not_handed_over() {
         assert_refused(&sandbox, command).await;
     }
     command.env.insert("API_KEY".into(), key.clone());
-    let error = sandbox.run(command.clone()).await.unwrap_err();
+    let error = sandbox.run(command.clone(), silent()).await.unwrap_err();
     assert!(!error.to_string().contains(&key), "the error quotes it");
     assert_refused(&sandbox, command).await;
 }
@@ -141,7 +146,9 @@ async fn a_bubblewrap_that_is_killed_leaves_an_unknown_result() {
     let dir = tempfile::tempdir().unwrap();
     let report = "while [ $1 != --json-status-fd ]; do shift; done
         echo '{\"child-pid\": 5}' > /proc/self/fd/$2; kill -9 $$";
-    let ran = with_script(&dir, report).run(Command::new("true")).await;
+    let ran = with_script(&dir, report)
+        .run(Command::new("true"), silent())
+        .await;
     assert!(matches!(ran, Err(SandboxError::Lost { .. })), "{ran:?}");
 }
 
@@ -174,7 +181,10 @@ async fn a_credential_that_is_turned_on_but_missing_is_reported() {
     ] {
         let settings = format!("[sandbox]\ncredentials = true\n{setting}");
         sandbox.credentials = Credentials::load(&settings, "").unwrap();
-        let error = sandbox.run(Command::new("true")).await.unwrap_err();
+        let error = sandbox
+            .run(Command::new("true"), silent())
+            .await
+            .unwrap_err();
         assert!(matches!(error, SandboxError::Refused { .. }), "{error}");
         assert!(error.to_string().contains(name), "{error}");
     }

@@ -47,9 +47,11 @@ const FIRST_ARGUMENT: u32 = 16;
 /// Calls from here on use another numbering, in which the checks below would miss.
 const OTHER_NUMBERING: u32 = 0x4000_0000;
 const AF_UNIX: u32 = 1;
+const AF_INET: u32 = 2;
 
-/// The filter in the form that the kernel reads, or nothing for an unknown processor.
-pub fn filter() -> Option<Vec<u8>> {
+/// The filter in the form that the kernel reads, or nothing for an unknown processor. With a gate,
+/// programs may also use IPv4, which reaches nothing but their own sandbox.
+pub fn filter(has_gate: bool) -> Option<Vec<u8>> {
     let processor = PROCESSOR?;
     // Operation, how many steps to skip if true and if false, value.
     let mut steps = vec![
@@ -69,6 +71,8 @@ pub fn filter() -> Option<Vec<u8>> {
         // Only the lower half: the kernel ignores the rest of this argument as well.
         (LOAD, 0, 0, FIRST_ARGUMENT),
         (IF_EQUAL, 0, 1, AF_UNIX),
+        (RETURN, 0, 0, ALLOW),
+        (IF_EQUAL, 0, 1, if has_gate { AF_INET } else { AF_UNIX }),
         (RETURN, 0, 0, ALLOW),
         (RETURN, 0, 0, DENY),
     ]);

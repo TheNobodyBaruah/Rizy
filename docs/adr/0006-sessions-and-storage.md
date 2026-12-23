@@ -65,7 +65,7 @@ all. A query may name only the tables its caller registered, and cannot create, 
 anything, so a query may come from a model.
 
 **Live state is one SQLite database in write-ahead mode** (`Database`): jobs, the audit log and
-the candidate ledger. Triggers stop the audit log from being changed or deleted by mistake; they do not stop someone who has the file and wants to. FR-6 adds signatures.
+the candidate ledger. Triggers stop the audit log from being changed or deleted by mistake; they do not stop someone who has the file and wants to. Signatures show such changes ([0008](0008-sandboxes.md)).
 Work is claimed with a lease that runs out, so a process that dies loses its claim and the next
 one resumes from the last checkpoint; a late holder's writes are refused. Opening checks that
 write-ahead mode really took effect and refuses otherwise, since some network file systems cannot

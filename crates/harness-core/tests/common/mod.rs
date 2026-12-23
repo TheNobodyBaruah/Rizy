@@ -8,7 +8,7 @@ use harness_ai::{
 use harness_core::{Agent, AgentEvent, Config, EventKind, Handle, Outcome, RunOptions, Safety};
 use harness_ext::{Command, Ended, Tool, ToolContext, ToolFault, ToolOutput};
 use harness_route::{Policy, Router};
-use harness_sandbox::{AuditLog, Sandbox, SandboxError, Tier};
+use harness_sandbox::{AuditLog, Outbound, Recorder, Sandbox, SandboxError, Tier};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -450,6 +450,8 @@ pub struct Pretend {
     stopped: Arc<AtomicBool>,
     /// What programs can see.
     pub credentials: Vec<String>,
+    /// What programs ask of the internet.
+    pub requests: Vec<Outbound>,
 }
 
 impl Pretend {
@@ -459,6 +461,7 @@ impl Pretend {
             programs: Log::default(),
             stopped: Arc::default(),
             credentials: Vec::new(),
+            requests: Vec::new(),
         }
     }
 
@@ -530,12 +533,24 @@ impl Sandbox for Pretend {
         self.credentials.clone()
     }
 
-    fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, SandboxError>> {
+    fn hosts(&self) -> Vec<String> {
+        self.requests.iter().map(|one| one.host.clone()).collect()
+    }
+
+    fn run(
+        &self,
+        command: Command,
+        record: Recorder,
+    ) -> BoxFuture<'_, Result<Ended, SandboxError>> {
         Box::pin(async move {
             let is_sleep = command.program == "sleep";
             self.programs.add(command.program);
             if let Behaviour::FailsLater(reason) = self.behaviour {
                 return Err(unavailable(reason));
+            }
+            for request in &self.requests {
+                // A program need not say that something went wrong.
+                let _ = record(request);
             }
             if is_sleep {
                 let _dropped = Dropped(self.stopped.clone());
@@ -551,6 +566,8 @@ impl Sandbox for Pretend {
 pub struct Notes {
     entries: Mutex<Vec<(String, Value)>>,
     is_full: bool,
+    /// The only action that cannot be added.
+    pub rejects: Option<&'static str>,
 }
 
 impl Notes {
@@ -569,7 +586,7 @@ impl Notes {
 
 impl AuditLog for Notes {
     fn write(&self, _: &str, action: &str, detail: &Value) -> Result<(), String> {
-        if self.is_full {
+        if self.is_full || self.rejects == Some(action) {
             return Err("the disk is full".into());
         }
         let entry = (action.into(), detail.clone());

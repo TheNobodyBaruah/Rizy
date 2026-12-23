@@ -14,9 +14,9 @@ Written on 2026-12-23, during phase 4. This is the overview: the reasons behind 
 | 3 Sessions and provenance | FR-4 | merged, pull request 4 |
 | 3 Recording and replay | FR-5 | merged, pull requests 5 and 6 |
 | 4 Safety, part 1: the process sandbox | FR-6.1, 6.3, 6.5 | merged, pull request 7 |
-| 4 Safety, part 2: safe paths and project trust | FR-6.2, 6.7 | on `phase-4-paths-and-trust` |
-| 4 Safety, part 3: the network gate | FR-6.6 | next |
-| 4 Safety, part 4: virtual machines | FR-6.4 | |
+| 4 Safety, part 2: safe paths and project trust | FR-6.2, 6.7 | merged, pull request 8 |
+| 4 Safety, part 3: the network gate | FR-6.6 | on `phase-4-network-gate` |
+| 4 Safety, part 4: virtual machines | FR-6.4 | next |
 
 Only `rizy route explain`, `rizy route validate` and `rizy trust` can be run. Everything else is a library until
 the interfaces come in phase 7.
@@ -94,7 +94,7 @@ version with its own files. CI checks this on pull requests.
 - **Queued messages.** Not stored until they are delivered.
 - **Audit log.** Lowering a session's data class is noted in the session file only.
 - **Recording.** Nothing fills in approvals or oracle verdicts yet.
-- **Audit log.** It is not signed yet. That comes with part 3 of phase 4.
+- **Audit log.** It is signed, but no command checks the signatures yet (`Database::verify_audit`).
 - **KVM.** The device exists under WSL, but the user has to join the group `kvm` before part 4.
 - **Local model servers.** They are found, but not registered while running (FR-2.4).
 - **Reference databases and InChIKeys.** They come with FR-10.

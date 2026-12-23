@@ -1,7 +1,11 @@
 //! The process sandbox, which uses bubblewrap (FR-6.3, FR-6.5).
 
 use crate::{
-    BoxFuture, Command, Credentials, Ended, Sandbox, SandboxError, Tier, grants, syscalls,
+    BoxFuture, Command, Credentials, Ended, Gate, Network, Recorder, Sandbox, SandboxError, Tier,
+    credentials,
+    gate::Task,
+    grants, syscalls,
+    way_out::{PORT, receive},
 };
 use harness_types::secrets;
 use rustix::{
@@ -16,17 +20,18 @@ use std::{
     io::{self, Seek, Write},
     os::{
         fd::{AsRawFd, BorrowedFd, RawFd},
-        unix::{ffi::OsStrExt, fs::FileExt, process::ExitStatusExt},
+        unix::{ffi::OsStrExt, fs::FileExt, net::UnixStream, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
     pin::pin,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command as Process},
-    sync::OnceCell,
+    sync::{OnceCell, oneshot},
     time::{Instant, timeout, timeout_at},
 };
 
@@ -35,6 +40,26 @@ const CHECK_LIMIT: Duration = Duration::from_secs(20);
 
 /// The home folder that a program sees.
 const SANDBOX_HOME: &str = "/tmp";
+
+/// Where a program finds the helper that opens the way to the gate.
+const HELPER: &str = "/run/rizy/way-out";
+
+/// Where programs look for the certificates that they trust.
+const TRUSTED: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+/// Variables that name that file, for programs that look elsewhere.
+const TRUSTED_ENV: [&str; 7] = [
+    "SSL_CERT_FILE",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "PIP_CERT",
+    "GIT_SSL_CAINFO",
+    "NODE_EXTRA_CA_CERTS",
+    "CARGO_HTTP_CAINFO",
+];
+
+/// Variables that name the gate.
+const PROXY_ENV: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
 
 /// How long to wait for the last output of a program that was stopped.
 const LAST_WORDS: Duration = Duration::from_secs(2);
@@ -82,6 +107,8 @@ pub struct ProcessSandbox {
     pub cgroups: Option<bool>,
     /// What programs may see of the user's credentials. Nothing, unless the user says so.
     pub credentials: Credentials,
+    /// What programs may reach on the internet. Nothing, unless the user says so.
+    pub network: Network,
     home: PathBuf,
     found: OnceCell<bool>,
 }
@@ -96,6 +123,7 @@ impl ProcessSandbox {
             limits: Limits::default(),
             cgroups: None,
             credentials: Credentials::default(),
+            network: Network::default(),
             home: home.into(),
             found: OnceCell::new(),
         }
@@ -149,7 +177,7 @@ impl ProcessSandbox {
         }
     }
 
-    async fn start(&self, command: &Command) -> Result<Running, SandboxError> {
+    async fn start(&self, command: &Command, record: Recorder) -> Result<Running, SandboxError> {
         let refused = |reason| SandboxError::Refused { reason };
         for (name, value) in &command.env {
             if secrets::find(value).is_some() {
@@ -174,8 +202,13 @@ impl ProcessSandbox {
         let shown = tokio::task::spawn_blocking(look).await;
         let shown = shown.map_err(|error| Self::unavailable(error.to_string()))?;
         let shown = shown.map_err(refused)?;
-        let options = self.options(command, shown.options);
-        let filter = syscalls::filter();
+        let way_out = if self.network.is_open() {
+            Some(WayOut::prepare(&self.network, record).map_err(Self::unavailable)?)
+        } else {
+            None
+        };
+        let options = self.options(command, shown.options, way_out.as_ref());
+        let filter = syscalls::filter(way_out.is_some());
         let filter =
             filter.ok_or_else(|| Self::unavailable("this kind of processor is not supported"))?;
         let files = Files::new(&options, &filter);
@@ -194,7 +227,12 @@ impl ProcessSandbox {
         for (option, file) in files.named() {
             process.arg(option).arg(file.as_raw_fd().to_string());
         }
-        process.args(["--", "/usr/bin/prlimit", "--core=0"]);
+        process.arg("--");
+        if let Some(way_out) = &way_out {
+            let number = way_out.inner.as_raw_fd().to_string();
+            process.args([HELPER, &number]);
+        }
+        process.args(["/usr/bin/prlimit", "--core=0"]);
         process.arg(format!("--nproc={}", self.limits.processes));
         if !cgroups {
             process.arg(format!("--as={}", self.limits.memory));
@@ -204,10 +242,14 @@ impl ProcessSandbox {
         process.stderr(Stdio::piped());
         let shared = files.named().map(|(_, file)| file.as_raw_fd());
         let shared = shown.open.iter().map(AsRawFd::as_raw_fd).chain(shared);
+        let own = way_out.iter();
+        let own = own.flat_map(|own| [own.inner.as_raw_fd(), own.certificate.as_raw_fd()]);
+        let shared = shared.chain(own);
         let shared: Vec<RawFd> = shared.collect();
         let share = move || {
             for number in &shared {
-                // SAFETY: `files` and `shown` keep these open until after the process was started.
+                // SAFETY: `files`, `shown` and `way_out` keep these open until after the process
+                // was started.
                 let file = unsafe { BorrowedFd::borrow_raw(*number) };
                 fcntl_setfd(file, FdFlags::empty())?;
             }
@@ -220,11 +262,21 @@ impl ProcessSandbox {
             let program = self.program.display();
             Self::unavailable(format!("{program} cannot be started: {error}"))
         })?;
-        Ok(Running { child, files })
+        Ok(Running {
+            child,
+            files,
+            // This also closes our copy of the helper's socket.
+            gate: way_out.map(WayOut::open),
+        })
     }
 
     /// What the sandbox is made of, in the order in which it is put together.
-    fn options(&self, command: &Command, granted: Vec<OsString>) -> Vec<OsString> {
+    fn options(
+        &self,
+        command: &Command,
+        granted: Vec<OsString>,
+        way_out: Option<&WayOut>,
+    ) -> Vec<OsString> {
         let mut options = Vec::<OsString>::new();
         let mut add = |parts: &[&str]| options.extend(parts.iter().map(OsString::from));
         add(&["--unshare-all", "--unshare-user", "--disable-userns"]);
@@ -250,13 +302,26 @@ impl ProcessSandbox {
             }
         }
         // What programs need to start and to know the time, and public certificates.
-        for place in [
-            "/etc/alternatives",
-            "/etc/ld.so.cache",
-            "/etc/localtime",
-            "/etc/ssl/certs",
-        ] {
+        for place in ["/etc/alternatives", "/etc/ld.so.cache", "/etc/localtime"] {
             add(&["--ro-bind-try", place, place]);
+        }
+        if let Some(way_out) = way_out {
+            let certificate = way_out.certificate.as_raw_fd().to_string();
+            add(&["--ro-bind-data", &certificate, TRUSTED]);
+            let proxy = format!("http://127.0.0.1:{PORT}");
+            for name in PROXY_ENV {
+                add(&["--setenv", name, &proxy]);
+            }
+            for name in TRUSTED_ENV {
+                add(&["--setenv", name, TRUSTED]);
+            }
+            for (name, placeholder) in way_out.gate.placeholders() {
+                add(&["--setenv", name, placeholder]);
+            }
+            let helper = way_out.helper.to_string_lossy();
+            add(&["--ro-bind", &helper, HELPER]);
+        } else {
+            add(&["--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs"]);
         }
         let scratch = self.limits.scratch.to_string();
         add(&["--proc", "/proc", "--dev", "/dev"]);
@@ -266,9 +331,18 @@ impl ProcessSandbox {
         options
     }
 
-    async fn execute(&self, command: Command, limit: Duration) -> Result<Ended, SandboxError> {
+    async fn execute(
+        &self,
+        command: Command,
+        limit: Duration,
+        record: Recorder,
+    ) -> Result<Ended, SandboxError> {
         let deadline = Instant::now() + limit;
-        let Running { mut child, files } = self.start(&command).await?;
+        let Running {
+            mut child,
+            files,
+            gate,
+        } = self.start(&command, record).await?;
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let mut ended = Ended::default();
@@ -309,6 +383,9 @@ impl ProcessSandbox {
         ended.truncated = more_out || more_err;
         for text in [&mut ended.stdout, &mut ended.stderr] {
             self.credentials.redact(text);
+            for value in gate.iter().flat_map(|open| open.gate.values()) {
+                credentials::remove(text, value);
+            }
         }
         let report = files.report();
         match (&status, report.code) {
@@ -332,6 +409,14 @@ impl ProcessSandbox {
                 return Err(Self::unavailable(reason));
             }
         }
+        // The helper came first. Without its message, only it ran and not the program.
+        if let Some(open) = gate
+            && !matches!(timeout(LAST_WORDS, open.is_ready).await, Ok(Ok(())))
+        {
+            let said = String::from_utf8_lossy(&ended.stderr);
+            let reason = format!("there is no way to the network gate: {}", said.trim());
+            return Err(Self::unavailable(reason));
+        }
         Ok(ended)
     }
 }
@@ -346,8 +431,12 @@ impl Sandbox for ProcessSandbox {
     }
 
     fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>> {
+        // The trial makes no requests.
+        let nothing: Recorder = Arc::new(|_| Err("only a trial".into()));
         Box::pin(async {
-            let ended = self.execute(Command::new("true"), CHECK_LIMIT).await?;
+            let ended = self
+                .execute(Command::new("true"), CHECK_LIMIT, nothing)
+                .await?;
             if ended.code == 0 {
                 Ok(())
             } else {
@@ -358,9 +447,17 @@ impl Sandbox for ProcessSandbox {
         })
     }
 
-    fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, SandboxError>> {
+    fn hosts(&self) -> Vec<String> {
+        self.network.hosts()
+    }
+
+    fn run(
+        &self,
+        command: Command,
+        record: Recorder,
+    ) -> BoxFuture<'_, Result<Ended, SandboxError>> {
         let limit = command.timeout.unwrap_or(self.limits.timeout);
-        Box::pin(self.execute(command, limit))
+        Box::pin(self.execute(command, limit, record))
     }
 }
 
@@ -368,6 +465,68 @@ struct Running {
     /// Bubblewrap. Dropping it kills it, and the sandbox with it.
     child: Child,
     files: Files,
+    gate: Option<OpenGate>,
+}
+
+/// What is needed for a way out of a sandbox that is yet to be started.
+struct WayOut {
+    gate: Arc<Gate>,
+    helper: PathBuf,
+    /// The certificate to trust.
+    certificate: File,
+    /// Our end of a pair of sockets, and the helper's.
+    ours: UnixStream,
+    inner: UnixStream,
+}
+
+/// A gate that serves a sandbox until this is dropped.
+struct OpenGate {
+    gate: Arc<Gate>,
+    /// Answers when the way is open.
+    is_ready: oneshot::Receiver<()>,
+    _task: Task,
+}
+
+impl WayOut {
+    fn prepare(network: &Network, record: Recorder) -> Result<Self, String> {
+        let helper = network.helper.clone();
+        let helper = helper.ok_or("no helper was named for the network gate")?;
+        let gate = Gate::new(network, record)?;
+        let files = memory(gate.certificate().as_bytes());
+        let certificate = files.map_err(|error| error.to_string())?;
+        let (ours, inner) = UnixStream::pair().map_err(|error| error.to_string())?;
+        Ok(Self {
+            gate: Arc::new(gate),
+            helper,
+            certificate,
+            ours,
+            inner,
+        })
+    }
+
+    fn open(self) -> OpenGate {
+        let (tell, is_ready) = oneshot::channel();
+        let (gate, ours) = (Arc::clone(&self.gate), self.ours);
+        let task = tokio::spawn(async move {
+            if let Ok(Some(listener)) = receive(ours).await {
+                let _ = tell.send(());
+                gate.serve(listener).await;
+            }
+        });
+        OpenGate {
+            gate: self.gate,
+            is_ready,
+            _task: Task(task),
+        }
+    }
+}
+
+/// A file that is only in memory.
+fn memory(content: &[u8]) -> io::Result<File> {
+    let mut file = File::from(memfd_create("sandbox", MemfdFlags::CLOEXEC)?);
+    file.write_all(content)?;
+    file.rewind()?;
+    Ok(file)
 }
 
 /// Files in memory through which bubblewrap is told what to do, and tells what it did.
@@ -388,12 +547,6 @@ struct Report {
 
 impl Files {
     fn new(options: &[OsString], filter: &[u8]) -> io::Result<Self> {
-        let file = |content: &[u8]| -> io::Result<File> {
-            let mut file = File::from(memfd_create("sandbox", MemfdFlags::CLOEXEC)?);
-            file.write_all(content)?;
-            file.rewind()?;
-            Ok(file)
-        };
         let mut joined = Vec::new();
         for option in options {
             let option: &OsStr = option;
@@ -404,9 +557,9 @@ impl Files {
             joined.push(0);
         }
         Ok(Self {
-            options: file(&joined)?,
-            filter: file(filter)?,
-            status: file(b"")?,
+            options: memory(&joined)?,
+            filter: memory(filter)?,
+            status: memory(b"")?,
         })
     }
 

@@ -62,6 +62,21 @@ pub enum StoreError {
     /// The database failed.
     #[error("database: {0}")]
     Database(#[from] rusqlite::Error),
+    /// The key that signs the audit log cannot be used. It is never replaced, because then nobody
+    /// could tell whether the older entries are real.
+    #[error("{} cannot sign the audit log: {reason}", path.display())]
+    AuditKey {
+        /// The key's file.
+        path: PathBuf,
+        /// Why.
+        reason: String,
+    },
+    /// The audit log is not as it was written.
+    #[error("the audit log was changed: entry {entry} does not match its signature")]
+    AuditChanged {
+        /// The first entry that is wrong, or that follows a missing one.
+        entry: i64,
+    },
     /// The file system cannot hold the database safely.
     #[error("{} is on a file system without shared memory; move it to a local disk", path.display())]
     UnsafeLocation {

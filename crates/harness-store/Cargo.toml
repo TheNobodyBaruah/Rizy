@@ -11,6 +11,7 @@ workspace = true
 # Dependencies point downward only. The allowed list for each crate is in
 # crates/harness-layering/src/lib.rs; docs/adr/0001-layering.md says why.
 [dependencies]
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 arrow = { version = "60.2.0", default-features = false, features = ["json"] }
 datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet"] }
 futures = "0.3.34"

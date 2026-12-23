@@ -300,6 +300,62 @@ async fn the_audit_log_names_the_credentials_that_a_command_could_see() {
     }
 }
 
+fn request(host: &str, refused: Option<&str>) -> harness_sandbox::Outbound {
+    harness_sandbox::Outbound {
+        method: "GET".into(),
+        host: host.into(),
+        secrets: vec!["HF_TOKEN".into()],
+        refused: refused.map(String::from),
+    }
+}
+
+#[tokio::test]
+async fn every_outbound_request_is_in_the_audit_log() {
+    let audit = Arc::new(Notes::default());
+    let mut sandbox = Pretend::working();
+    sandbox.requests = vec![
+        request("huggingface.co", None),
+        request("evil.test", Some("not in the list")),
+    ];
+    let safety = Safety::new(Arc::new(sandbox), audit.clone());
+    let steps = vec![Step::Calls(vec![("shell", n(1))])];
+    let tools = vec![shameless(&Log::default())];
+    let mut rig = rig_with(steps, tools, "", |c| c.safety = Some(safety));
+    rig.run("go").await;
+    let entries = audit.entries();
+    let find = |action| {
+        let found = entries.iter().find(|(name, _)| name == action);
+        found.unwrap().1.clone()
+    };
+    let (command, sent, refused) = (find("command"), find("request"), find("request_refused"));
+    assert_eq!(command["hosts"], json!(["huggingface.co", "evil.test"]));
+    assert_eq!(sent["host"], "huggingface.co");
+    assert_eq!(sent["secrets"], json!(["HF_TOKEN"]));
+    assert_eq!(refused["host"], "evil.test");
+    assert_eq!(refused["reason"], "not in the list");
+    for entry in [&sent, &refused] {
+        assert_eq!(entry["call_id"], command["call_id"]);
+        assert_eq!(entry["tool"], "shell");
+    }
+}
+
+#[tokio::test]
+async fn a_call_fails_if_a_request_cannot_be_recorded() {
+    let mut audit = Notes::default();
+    audit.rejects = Some("request");
+    let audit = Arc::new(audit);
+    let mut sandbox = Pretend::working();
+    sandbox.requests = vec![request("huggingface.co", None)];
+    let safety = Safety::new(Arc::new(sandbox), audit.clone());
+    let steps = vec![Step::Calls(vec![("shell", n(1))])];
+    // This tool always claims that all went well.
+    let tools = vec![shameless(&Log::default())];
+    let mut rig = rig_with(steps, tools, "", |c| c.safety = Some(safety));
+    rig.run("go").await;
+    let transcript = format!("{:?}", rig.transcript());
+    assert!(transcript.contains("the disk is full"), "{transcript}");
+}
+
 /// Files are reached through the core as well, so that no tool can forget the check.
 #[cfg(target_os = "linux")]
 #[tokio::test]

@@ -75,8 +75,8 @@ credential_files = ["~/.aws/credentials"]
 credential_variables = ["HF_TOKEN"]
 ```
 
-Part 3 of phase 4 adds placeholders, which let programs use a key without seeing it. That is safer
-wherever it works.
+Placeholders (entries 11 and 12) let programs use a key without seeing it. That is safer wherever it
+works.
 
 ### 8. The kernel checks paths while it opens them
 
@@ -104,3 +104,39 @@ wherever it works.
 | **We do** | The same, and then we save a hash of each file in the project's `.rizy` folder. If one changes, or a new one appears, the project is not trusted until you agree again. |
 | **Why** | Otherwise a project could be harmless when you agree, and bring something else with the next `git pull`. |
 | **The price** | You are asked again after each such change. |
+
+### 11. The network gate opens HTTPS, and lets nothing else through
+
+| | |
+| --- | --- |
+| **The PRD says** | A proxy on the host swaps a placeholder for the real secret on a request to that secret's own domain (FR-6.6). It does not say how the proxy can see into HTTPS. |
+| **We do** | For each program, the gate makes a certificate authority that only this program trusts. Its key exists only in Rizy's memory. Only HTTPS on port 443 is let through, with HTTP/1.1, and only to host names that you list in full, such as `api.github.com`. |
+| **Why** | Without opening HTTPS, the gate could neither put a key in nor see that a request is meant for another host. Every way that is closed is one less to check. |
+| **The price** | Programs that ignore proxy settings, or that accept only certain certificates, cannot reach anything. WebSockets, `git` over SSH and patterns such as `*.example.com` do not work. |
+
+### 12. Placeholders work in headers only, and answers are searched for keys
+
+| | |
+| --- | --- |
+| **The PRD says** | The placeholder is swapped on a request to the secret's own domain. |
+| **We do** | It is swapped in headers, also inside a user name and password. In an address, it is refused. In a body, it is sent as it is. Keys in an answer are replaced by stars. |
+| **Why** | Servers write addresses into their logs. And a host that repeats what it was sent would hand the key to the program after all. |
+| **The price** | Services that want the key in the address or in the body do not work this way. An answer that is compressed although we asked for plain text is refused. |
+
+### 13. Who signs the audit log, and what that shows
+
+| | |
+| --- | --- |
+| **The PRD says** | Outbound calls are written to the signed audit log (FR-6.6). |
+| **We do** | Every entry is signed with a key beside the database, `audit.key`, together with the signature before it. A changed, missing, added or moved entry is noticed. A request that cannot be recorded is not sent. |
+| **What it does not show** | That the newest entries were cut off by someone who also reset the database's own counter, unless you noted the newest signature somewhere else. And whoever can use your account can read the key and sign a false log. |
+| **The price** | If the key is lost, the database does not open. It is never replaced silently, because then nobody could tell whether the old entries are real. |
+
+```toml
+[sandbox.network]                              # leave this out, and programs have no network
+hosts = ["api.github.com", "huggingface.co"]
+
+[[sandbox.network.secret]]                     # programs see a placeholder in this variable
+variable = "HF_TOKEN"
+hosts = ["huggingface.co"]
+```

@@ -9,6 +9,7 @@
 //!
 //! See `docs/adr/0006-sessions-and-storage.md`.
 
+mod audit;
 mod candidate;
 mod content;
 mod database;
@@ -18,6 +19,7 @@ mod session;
 mod table;
 mod trace_index;
 
+pub use audit::AuditState;
 pub use candidate::{Candidate, CandidateLease, Novelty, Reference, StructureKey, check_novelty};
 pub use content::ContentStore;
 pub use database::{AuditEntry, Database, Job, JobLease};
