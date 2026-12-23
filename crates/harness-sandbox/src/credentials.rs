@@ -4,8 +4,7 @@ use harness_types::secrets::REDACTED;
 use serde::Deserialize;
 use std::{
     env,
-    ffi::{OsStr, OsString},
-    fs,
+    ffi::OsString,
     path::{Component, Path, PathBuf},
 };
 
@@ -103,32 +102,19 @@ impl Credentials {
         files.chain(self.variables.iter().cloned()).collect()
     }
 
-    /// Options that make everything visible in a sandbox whose home folder is `inside`. Files
-    /// cannot be changed there.
-    pub(crate) fn options(&self, home: &Path, inside: &Path) -> Result<Vec<OsString>, String> {
-        let mut options = Vec::<OsString>::new();
-        let mut add = |parts: &[&OsStr]| options.extend(parts.iter().map(OsString::from));
-        for file in &self.files {
-            let turned_on = format!("{} is turned on in your settings, but", shown(file));
-            let source = home.join(file).canonicalize();
-            let source = source.map_err(|error| format!("{turned_on} cannot be read: {error}"))?;
-            let own = home.canonicalize().map(|home| home.join(".rizy"));
-            if own.is_ok_and(|own| source.starts_with(&own) || own.starts_with(&source)) {
-                return Err(format!("{turned_on} it leads to Rizy's own settings"));
-            }
-            let place = inside.join(file);
-            add(&["--ro-bind".as_ref(), source.as_ref(), place.as_ref()]);
-            for socket in sockets(&source) {
-                let place = place.join(socket);
-                add(&["--ro-bind".as_ref(), "/dev/null".as_ref(), place.as_ref()]);
-            }
-        }
+    /// Each file below the home folder, and its name for messages.
+    pub(crate) fn files(&self) -> impl Iterator<Item = (&Path, String)> {
+        self.files.iter().map(|file| (file.as_path(), shown(file)))
+    }
+
+    /// Each variable with its value.
+    pub(crate) fn variables(&self) -> Result<Vec<(&str, OsString)>, String> {
+        let mut found = Vec::new();
         for name in &self.variables {
             let missing = || format!("{name} is turned on in your settings, but is not set");
-            let value = env::var_os(name).ok_or_else(missing)?;
-            add(&["--setenv".as_ref(), name.as_ref(), &value]);
+            found.push((name.as_str(), env::var_os(name).ok_or_else(missing)?));
         }
-        Ok(options)
+        Ok(found)
     }
 
     /// Removes the values of the variables from what a program printed. This prevents accidents;
@@ -180,22 +166,4 @@ fn below_home(file: &str) -> Result<PathBuf, CredentialsError> {
         return Err(invalid("holds Rizy's own settings"));
     }
     Ok(path.into())
-}
-
-/// Sockets inside a folder, relative to it. They lead to programs outside the sandbox.
-fn sockets(folder: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let name = PathBuf::from(entry.file_name());
-        if kind.is_dir() {
-            let inner = sockets(&entry.path());
-            found.extend(inner.iter().map(|socket| name.join(socket)));
-        } else if !kind.is_file() && !kind.is_symlink() {
-            found.push(name);
-        }
-    }
-    found
 }

@@ -35,5 +35,7 @@ pub use tokio_util::sync::CancellationToken;
 
 /// Model selection, for the crates above.
 pub use harness_route as route;
+/// Sandboxes and project trust, for the crates above.
+pub use harness_sandbox as sandbox;
 /// Recording, for the crates above.
 pub use harness_trace as trace;

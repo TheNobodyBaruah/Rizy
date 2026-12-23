@@ -1,11 +1,14 @@
 //! Deciding whether a tool call may run, and connecting tools to the sandbox (FR-6.1).
 
 use crate::{CancellationToken, batch::Call};
-use harness_ext::{BoxFuture, Command, Ended, NotRun, RunCommand, ToolOutput};
-use harness_sandbox::{AuditLog, Sandbox};
+use harness_ext::{
+    BoxFuture, Command, Ended, NoAccess, NotRun, ReachFiles, RunCommand, ToolOutput,
+};
+use harness_sandbox::{AuditLog, FenceError, Folder, Sandbox};
 use harness_store::Database;
 use serde_json::{Value, json};
 use std::{
+    fs::File,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -22,12 +25,26 @@ const IN_PROCESS: &str = "in_process";
 pub struct Safety {
     sandbox: Arc<dyn Sandbox>,
     audit: Arc<dyn AuditLog>,
+    folder: Option<Arc<dyn Folder>>,
 }
 
 impl Safety {
     /// Runs commands in `sandbox` and writes every call to `audit`.
     pub fn new(sandbox: Arc<dyn Sandbox>, audit: Arc<dyn AuditLog>) -> Self {
-        Self { sandbox, audit }
+        Self {
+            sandbox,
+            audit,
+            folder: None,
+        }
+    }
+
+    /// Lets tools use the files in `folder`. Without this they can use none.
+    #[must_use]
+    pub fn with_folder(self, folder: impl Folder + 'static) -> Self {
+        Self {
+            folder: Some(Arc::new(folder)),
+            ..self
+        }
     }
 }
 
@@ -229,6 +246,36 @@ impl Guard {
         }
     }
 
+    /// Does something with a file, unless the call is over.
+    fn file<T>(
+        &self,
+        path: &str,
+        work: impl FnOnce(&dyn Folder) -> Result<T, FenceError>,
+    ) -> Result<T, NoAccess> {
+        let Some(audited) = &self.audited else {
+            let reason = "nothing is used while a recording is repeated";
+            return Err(NoAccess(reason.into()));
+        };
+        if self.cancel.is_cancelled() {
+            return Err(NoAccess("the call is over".into()));
+        }
+        let result = match &audited.safety.folder {
+            Some(folder) => work(&**folder),
+            None => Err(FenceError::Refused {
+                path: path.into(),
+                reason: "this agent has no folder".into(),
+            }),
+        };
+        result.map_err(|error| {
+            if let FenceError::Refused { path, reason } = &error {
+                // Nothing happens either way, so a full disk changes nothing here.
+                let detail = json!({ "path": path, "reason": reason });
+                let _ = audited.write("file_refused", IN_PROCESS, &detail);
+            }
+            NoAccess(error.to_string())
+        })
+    }
+
     /// Ends the call. Returns what really became of it, whatever the tool says, and where it ran.
     pub fn close(
         &self,
@@ -264,5 +311,15 @@ impl Guard {
 impl RunCommand for Guard {
     fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, NotRun>> {
         Box::pin(self.command(command))
+    }
+}
+
+impl ReachFiles for Guard {
+    fn open(&self, path: &str) -> Result<File, NoAccess> {
+        self.file(path, |folder| folder.open(path))
+    }
+
+    fn replace(&self, path: &str, content: &[u8]) -> Result<(), NoAccess> {
+        self.file(path, |folder| folder.replace(path, content))
     }
 }

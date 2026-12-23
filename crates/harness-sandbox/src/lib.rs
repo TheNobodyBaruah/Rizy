@@ -9,15 +9,21 @@
 )]
 mod credentials;
 #[cfg(target_os = "linux")]
+mod fence;
+#[cfg(target_os = "linux")]
 mod grants;
 #[cfg(target_os = "linux")]
 mod process;
 mod sandbox;
 #[cfg(target_os = "linux")]
 mod syscalls;
+mod trust;
 
 pub use credentials::{Credentials, CredentialsError};
+#[cfg(target_os = "linux")]
+pub use fence::Fence;
 pub use harness_types::{Command, Ended};
 #[cfg(target_os = "linux")]
 pub use process::{Limits, ProcessSandbox};
-pub use sandbox::{AuditLog, BoxFuture, Sandbox, SandboxError, Tier};
+pub use sandbox::{AuditLog, BoxFuture, FenceError, Folder, Sandbox, SandboxError, Tier};
+pub use trust::{Item, Kind, Project, TrustError, TrustStore, Trusted};

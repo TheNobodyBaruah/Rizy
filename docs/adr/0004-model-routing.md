@@ -2,7 +2,7 @@
 
 **One decision.** `Router::resolve` returns a `Decision`, which a turn acts on and `rizy route explain` prints, so the two cannot differ (FR-3.7).
 
-**Files.** Endpoints and models come from `providers.toml` in the user's `~/.rizy` (or `RIZY_HOME`). Policy comes from `policy.toml` there and from `.rizy/policy.toml` in the workspace. A workspace cannot define endpoints, because a cloned repository could then send prompts and keys elsewhere.
+**Files.** Endpoints and models come from `providers.toml` in the user's `~/.rizy` (or `RIZY_HOME`). Policy comes from `policy.toml` there and from `.rizy/policy.toml` in the workspace, if the user trusts it ([0008](0008-sandboxes.md)). A workspace cannot define endpoints, because a cloned repository could then send prompts and keys elsewhere.
 
 **Which rule applies.** In each file the most specific matching rule wins, then the first. The workspace's rule sets the requirements, even when a pin chose the model. A workspace rule replaces the user's rule of the same name.
 

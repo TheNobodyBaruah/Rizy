@@ -299,3 +299,46 @@ async fn the_audit_log_names_the_credentials_that_a_command_could_see() {
         assert_eq!(command.unwrap().1["credentials"], json!(names));
     }
 }
+
+/// Files are reached through the core as well, so that no tool can forget the check.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_tool_reaches_only_files_in_the_agents_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("inside"), "inside").unwrap();
+    std::fs::write(dir.path().join("outside"), "outside").unwrap();
+    for has_folder in [true, false] {
+        let audit = Arc::new(Notes::default());
+        let mut safety = Safety::new(Arc::new(Pretend::working()), audit.clone());
+        if has_folder {
+            let fence = harness_sandbox::Fence::new(&project, dir.path()).unwrap();
+            safety = safety.with_folder(fence);
+        }
+        let (send, mut late) = tokio::sync::mpsc::channel(1);
+        let tool = fake("files", move |_, context| {
+            let send = send.clone();
+            async move {
+                let read = ["inside", "../outside"].map(|path| context.open_file(path).is_ok());
+                let wrote = context.replace_file("new", b"new").is_ok();
+                send.send(context).await.unwrap();
+                Ok(ToolOutput::text(format!("{read:?} {wrote}")))
+            }
+        });
+        let steps = vec![Step::Calls(vec![("files", n(1))])];
+        let mut rig = rig_with(steps, vec![tool], "", |c| c.safety = Some(safety));
+        rig.run("go").await;
+        let expected = format!("result: [{has_folder}, false] {has_folder}");
+        assert!(
+            rig.transcript().contains(&expected),
+            "{:?}",
+            rig.transcript()
+        );
+        let entries = audit.entries();
+        let refused = entries.iter().find(|(action, _)| action == "file_refused");
+        assert!(refused.is_some(), "{entries:?}");
+        let context = late.recv().await.unwrap();
+        assert!(context.open_file("inside").is_err(), "the call is over");
+    }
+}
