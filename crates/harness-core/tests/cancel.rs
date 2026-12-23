@@ -6,8 +6,8 @@ mod common;
 use common::*;
 use harness_ai::{BoxFuture, Content, Event, Message, ProviderError};
 use harness_core::{
-    Agent, AgentEvent, CancellationToken, Compactor, Config, EventKind, Hooks, Identity, Moment,
-    Outcome, RunOptions, TurnDecision, TurnReport,
+    Agent, AgentEvent, CancellationToken, Compactor, Config, ContextView, EventKind, Hooks,
+    Identity, Moment, Outcome, RunOptions, TurnDecision, TurnReport,
 };
 use harness_ext::ToolOutput;
 use std::{fs, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
@@ -62,13 +62,17 @@ impl Hooks for Stuck {
 }
 
 impl Compactor for Stuck {
-    fn compact<'a>(&'a self, _: Moment, _: &'a [Message]) -> BoxFuture<'a, Option<Vec<Message>>> {
+    fn compact<'a>(
+        &'a self,
+        _: Moment,
+        _: &'a ContextView<'a>,
+    ) -> BoxFuture<'a, Result<Option<Vec<Message>>, String>> {
         Box::pin(async {
             if !self.0.is_cancelled() {
                 self.0.cancel();
                 std::future::pending::<()>().await;
             }
-            None
+            Ok(None)
         })
     }
 }

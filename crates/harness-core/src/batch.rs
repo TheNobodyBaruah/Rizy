@@ -1,11 +1,20 @@
 //! Running the tool calls of one answer (FR-1.3).
 
-use crate::{CancellationToken, EventKind, SetupError, event::Emitter};
+use crate::{
+    Archive, CancellationToken, EventKind, Files, Handle, SetupError,
+    archive::{Asked, record},
+    event::Emitter,
+    session::Record,
+};
 use harness_ai::{Content, ToolSpec};
 use harness_ext::{Progress, Tool, ToolContext, ToolFault, ToolOutput};
 use jsonschema::Validator;
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::mpsc,
     task::{Id, JoinError, JoinSet},
@@ -14,6 +23,7 @@ use tokio::{
 
 /// The agent's tools, with their schemas ready for checking.
 pub struct Toolbox {
+    archive: Option<Archive>,
     entries: Vec<Entry>,
     /// In the order they were configured, which stays the same for the whole conversation.
     pub specs: Vec<ToolSpec>,
@@ -37,12 +47,14 @@ pub struct Batch {
     pub results: Vec<Content>,
     /// Whether every call succeeded and considers the job complete.
     pub finished: bool,
-    /// A tool that turned out to be unusable.
+    /// What the calls that succeeded used.
+    pub files: Files,
+    /// Why the run cannot go on: a tool is unusable, or a result could not be stored.
     pub fault: Option<String>,
 }
 
 impl Toolbox {
-    pub fn new(tools: Vec<Arc<dyn Tool>>) -> Result<Self, SetupError> {
+    pub fn new(tools: Vec<Arc<dyn Tool>>, archive: Option<Archive>) -> Result<Self, SetupError> {
         let (mut entries, mut specs) = (Vec::<Entry>::new(), Vec::new());
         for tool in tools {
             let name = tool.name().to_owned();
@@ -68,7 +80,11 @@ impl Toolbox {
                 validator,
             });
         }
-        Ok(Self { entries, specs })
+        Ok(Self {
+            archive,
+            entries,
+            specs,
+        })
     }
 
     /// Finds the tool and checks the arguments. The error is for the model.
@@ -107,17 +123,29 @@ impl Toolbox {
     pub async fn run(
         &self,
         calls: Vec<Call>,
+        asked: Asked<'_>,
         cancel: &CancellationToken,
         grace: Duration,
+        handle: &Handle,
         out: &mut Emitter,
     ) -> Batch {
+        // Also cancelled when the session cannot be stored any more: nothing may run then.
+        let cancel = &cancel.child_token();
+        let mut done = Done {
+            files: Files::default(),
+            fault: None,
+            handle,
+            stop: cancel,
+        };
         let mut outputs: Vec<Option<ToolOutput>> = calls.iter().map(|_| None).collect();
         let mut jobs = Vec::new();
         for (index, call) in calls.iter().enumerate() {
             match self.check(call) {
                 Ok(tool) => jobs.push(Job::new(index, call, tool)),
                 Err(problem) => {
-                    finish(&mut outputs[index], call, ToolOutput::error(problem), out).await;
+                    let output = ToolOutput::error(problem);
+                    done.finish(&mut outputs, index, call, output, Files::default(), out)
+                        .await;
                 }
             }
         }
@@ -126,7 +154,7 @@ impl Toolbox {
             tasks: JoinSet::new(),
             calls: HashMap::new(),
         };
-        let (mut deadline, mut fault) = (None, None);
+        let mut deadline = None;
         while outputs.iter().any(Option::is_none) {
             for position in 0..jobs.len() {
                 let job = &jobs[position];
@@ -138,6 +166,10 @@ impl Toolbox {
                     continue;
                 }
                 let call = &calls[job.index];
+                // Stored before it starts, so that after a crash "never started" is certain.
+                if !done.store(|| Record::Started { call: job.index }) {
+                    break;
+                }
                 let (call_id, name) = (call.id.clone(), call.name.clone());
                 out.emit(EventKind::ToolStarted { call_id, name }).await;
                 running.start(job, call, cancel.child_token(), progress.clone());
@@ -165,9 +197,15 @@ impl Toolbox {
                         let Ok(report) = reports.try_recv() else { break };
                         show(report, out).await;
                     }
-                    let (index, output) = running.ended(ended, &calls, &mut fault);
+                    let (index, output) = running.ended(ended, &calls, &mut done.fault);
                     if let Some(output) = output {
-                        finish(&mut outputs[index], &calls[index], output, out).await;
+                        let job = jobs.iter().find(|job| job.index == index);
+                        let version = job.map_or("", |job| job.tool.version());
+                        let tool = (calls[index].name.as_str(), version);
+                        let output = record(self.archive.as_ref(), tool, asked, output);
+                        let files = job.filter(|_| !output.is_error).map(Job::files);
+                        let files = files.unwrap_or_default();
+                        done.finish(&mut outputs, index, &calls[index], output, files, out).await;
                     }
                 }
             }
@@ -180,7 +218,9 @@ impl Toolbox {
                 } else {
                     "the run was cancelled before this tool started"
                 };
-                finish(&mut outputs[index], call, ToolOutput::error(text), out).await;
+                let output = ToolOutput::error(text);
+                done.finish(&mut outputs, index, call, output, Files::default(), out)
+                    .await;
             }
         }
         let finished = outputs
@@ -188,15 +228,13 @@ impl Toolbox {
             .flatten()
             .all(|output| output.finishes && !output.is_error);
         let results = calls.into_iter().zip(outputs.into_iter().flatten());
-        let results = results.map(|(call, output)| Content::ToolResult {
-            call_id: call.id,
-            output: output.text,
-            is_error: output.is_error,
-        });
         Batch {
-            results: results.collect(),
+            results: results
+                .map(|(call, output)| result(&call, &output))
+                .collect(),
             finished,
-            fault,
+            files: done.files,
+            fault: done.fault,
         }
     }
 }
@@ -207,6 +245,7 @@ struct Job {
     tool: Arc<dyn Tool>,
     exclusive: bool,
     resources: Vec<String>,
+    reads: Vec<String>,
     started: bool,
 }
 
@@ -216,18 +255,30 @@ impl Job {
             index,
             exclusive: tool.is_exclusive(&call.arguments),
             resources: tool.resources(&call.arguments),
+            reads: tool.reads(&call.arguments),
             tool: Arc::clone(tool),
             started: false,
         }
     }
 
+    /// Two calls that only read the same thing do not conflict.
     fn conflicts(&self, other: &Self) -> bool {
-        self.exclusive
-            || other.exclusive
-            || self
-                .resources
-                .iter()
-                .any(|resource| other.resources.contains(resource))
+        let changes = |one: &Self, other: &Self| {
+            let mut used = other.resources.iter().chain(&other.reads);
+            used.any(|resource| one.resources.contains(resource))
+        };
+        self.exclusive || other.exclusive || changes(self, other) || changes(other, self)
+    }
+
+    fn files(&self) -> Files {
+        let changed: BTreeSet<_> = self.resources.iter().cloned().collect();
+        let read = self
+            .reads
+            .iter()
+            .filter(|file| !changed.contains(*file))
+            .cloned()
+            .collect();
+        Files { read, changed }
     }
 }
 
@@ -288,13 +339,57 @@ async fn show(report: Progress, out: &mut Emitter) {
     out.emit(EventKind::ToolProgress { call_id, text }).await;
 }
 
-async fn finish(slot: &mut Option<ToolOutput>, call: &Call, output: ToolOutput, out: &mut Emitter) {
-    let (text, is_error) = (output.text.clone(), output.is_error);
-    *slot = Some(output);
-    out.emit(EventKind::ToolFinished {
+fn result(call: &Call, output: &ToolOutput) -> Content {
+    Content::ToolResult {
         call_id: call.id.clone(),
-        output: text,
-        is_error,
-    })
-    .await;
+        output: output.text.clone(),
+        is_error: output.is_error,
+    }
+}
+
+/// Collects what comes out of a batch, storing it on the way.
+struct Done<'a> {
+    files: Files,
+    fault: Option<String>,
+    handle: &'a Handle,
+    stop: &'a CancellationToken,
+}
+
+impl Done<'_> {
+    /// Returns whether it worked. If not, the batch comes to an end.
+    fn store(&mut self, record: impl FnOnce() -> Record) -> bool {
+        let stored = self.handle.record(record);
+        if let Err(error) = &stored {
+            self.fault
+                .get_or_insert_with(|| format!("the work could not be saved: {error}"));
+            self.stop.cancel();
+        }
+        stored.is_ok()
+    }
+
+    async fn finish(
+        &mut self,
+        outputs: &mut [Option<ToolOutput>],
+        index: usize,
+        call: &Call,
+        output: ToolOutput,
+        files: Files,
+        out: &mut Emitter,
+    ) {
+        let result = result(call, &output);
+        let kept = files.clone();
+        self.store(|| Record::Result {
+            call: index,
+            result,
+            files: kept,
+        });
+        self.files.add(files);
+        let event = EventKind::ToolFinished {
+            call_id: call.id.clone(),
+            output: output.text.clone(),
+            is_error: output.is_error,
+        };
+        outputs[index] = Some(output);
+        out.emit(event).await;
+    }
 }

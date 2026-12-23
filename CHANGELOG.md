@@ -8,3 +8,5 @@
 - Added `rizy route explain`, which shows which model a task would use and why, and `rizy route validate`, which finds policy rules that can never work.
 - Added the agent core: it turns a prompt into model requests and tool calls, runs independent tools side by side, accepts messages while it works, can be cancelled at any point and stops before a budget is exceeded. No command uses it yet.
 - When a provider is busy, the error now quotes its explanation.
+- Conversations can be stored in a file and continued after a crash, with interrupted tool calls repaired and nothing stored ever rewritten. Long conversations are summarised before they outgrow the model. No command uses this yet.
+- Added storage for large files addressed by content, tables that can be queried with SQL, resumable jobs, an audit log, a record of where every result came from, and a ledger of candidates that were already evaluated. No command uses these yet.

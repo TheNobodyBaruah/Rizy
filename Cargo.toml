@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/harness-*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,3 +17,8 @@ missing_docs = "warn"
 undocumented_unsafe_blocks = "warn"
 unwrap_used = "warn"
 expect_used = "warn"
+
+# With the query engine's debugging information, every test program is almost 1 GB, and a dozen
+# of them are linked at once.
+[profile.dev.package."*"]
+debug = false

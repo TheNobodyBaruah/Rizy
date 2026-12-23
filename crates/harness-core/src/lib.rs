@@ -5,17 +5,26 @@
 //! of screens, files or what the tools are for. See `docs/adr/0005-agent-core.md`.
 
 mod agent;
+mod archive;
 mod batch;
 mod event;
 mod hooks;
 mod inbox;
 mod ledger;
+mod request;
+mod session;
+mod summary;
 
 pub use agent::{Agent, Config, Limits, RunOptions, RunReport, SetupError};
+pub use archive::Archive;
 pub use event::{AgentEvent, EventKind, Identity, Outcome};
-pub use hooks::{Compactor, Hooks, Moment, NoHooks, TurnDecision, TurnReport};
+/// Why a session could not be stored or read.
+pub use harness_store::StoreError;
+pub use hooks::{Compactor, ContextView, Hooks, Moment, NoHooks, TurnDecision, TurnReport};
 pub use inbox::{Delivery, Handle, QueueMode};
 pub use ledger::{BudgetLimit, Ledger, Reservation, Spend};
+pub use session::{Files, SessionLog};
+pub use summary::Summarizer;
 /// Stops a run and everything it started.
 pub use tokio_util::sync::CancellationToken;
 

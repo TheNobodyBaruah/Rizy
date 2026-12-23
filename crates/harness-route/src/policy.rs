@@ -19,8 +19,8 @@ pub const STAGES: [&str; 7] = [
     "compaction",
 ];
 
-/// How sensitive the data in a session is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// How sensitive the data in a session is, from least to most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DataClass {
     /// Already published.

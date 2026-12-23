@@ -11,7 +11,18 @@ workspace = true
 # Dependencies point downward only. The allowed list for each crate is in
 # crates/harness-layering/src/lib.rs; docs/adr/0001-layering.md says why.
 [dependencies]
+arrow = { version = "60.2.0", default-features = false, features = ["json"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet"] }
+futures = "0.3.34"
 harness-types = { path = "../harness-types" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+tempfile = "3.27.0"
+thiserror = "2.0.23"
 
 [build-dependencies]
 harness-layering = { path = "../harness-layering" }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }

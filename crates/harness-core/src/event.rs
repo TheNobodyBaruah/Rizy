@@ -54,6 +54,8 @@ pub enum EventKind {
     TurnStarted {
         /// The turn.
         turn: u32,
+        /// Identifies it everywhere: in the session, in provenance and in the trace.
+        step: Id,
     },
     /// A model was chosen, or refused, for this turn.
     ModelResolved(Box<Decision>),
@@ -102,6 +104,13 @@ pub enum EventKind {
         before: usize,
         /// Messages after.
         after: usize,
+    },
+    /// The conversation could not be shortened and stays as it is.
+    CompactionFailed {
+        /// When.
+        moment: Moment,
+        /// What went wrong.
+        reason: String,
     },
     /// The agent is idle. This is the last event of every run, and the only one that means so.
     Settled {

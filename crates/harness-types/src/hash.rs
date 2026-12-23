@@ -12,6 +12,15 @@ impl ContentHash {
     pub fn of(content: &[u8]) -> Self {
         Self(*blake3::hash(content).as_bytes())
     }
+    /// Hashes everything `reader` has, without holding it in memory.
+    ///
+    /// # Errors
+    /// Returns the reader's error.
+    pub fn of_reader(reader: impl std::io::Read) -> std::io::Result<Self> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(reader)?;
+        Ok(Self(*hasher.finalize().as_bytes()))
+    }
     /// Checks that `content` is what this hash names.
     ///
     /// # Errors

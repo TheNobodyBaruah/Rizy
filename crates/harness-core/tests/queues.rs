@@ -6,8 +6,8 @@ mod common;
 use common::*;
 use harness_ai::{BoxFuture, Message, ProviderError};
 use harness_core::{
-    Compactor, Delivery, EventKind, Hooks, Moment, Outcome, QueueMode, RunOptions, TurnDecision,
-    TurnReport,
+    Compactor, ContextView, Delivery, EventKind, Hooks, Moment, Outcome, QueueMode, RunOptions,
+    TurnDecision, TurnReport,
 };
 use harness_ext::ToolOutput;
 use std::{
@@ -220,15 +220,15 @@ impl Compactor for Summary {
     fn compact<'a>(
         &'a self,
         moment: Moment,
-        messages: &'a [Message],
-    ) -> BoxFuture<'a, Option<Vec<Message>>> {
+        view: &'a ContextView<'a>,
+    ) -> BoxFuture<'a, Result<Option<Vec<Message>>, String>> {
         Box::pin(async move {
-            if moment != self.at || messages.len() < 2 && moment != Moment::Overflow {
-                return None;
+            if moment != self.at || view.messages.len() < 2 && moment != Moment::Overflow {
+                return Ok(None);
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
             self.log.add("compacted");
-            Some(vec![Message::user(vec![text("summary")])])
+            Ok(Some(vec![Message::user(vec![text("summary")])]))
         })
     }
 }

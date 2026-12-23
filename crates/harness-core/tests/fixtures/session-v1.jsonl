@@ -1,0 +1,15 @@
+{"schema": "rizy.session/1", "session": "01KD5Q3V7E8Z4Y6X2W0T9S8000"}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8001", "parent": null, "kind": "setup", "system": "Be exact.", "tools": [{"name": "echo", "description": "A test tool.", "input_schema": {"type": "object"}}]}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8002", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8001", "kind": "class", "class": "internal", "reason": "raised by the configuration"}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8003", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8002", "kind": "message", "message": {"role": "user", "model": null, "content": [{"type": "text", "text": "go"}]}}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8004", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8003", "kind": "message", "message": {"role": "assistant", "model": "acme/large", "content": [{"type": "reasoning", "text": "hm", "opaque": {"issuer": "acme/large", "data": "c2ln", "encrypted": false}}, {"type": "tool_call", "id": "a", "name": "echo", "arguments": {"n": 1}}, {"type": "tool_call", "id": "b", "name": "echo", "arguments": {"n": 1}}]}, "tokens": 120, "step": "01KD5Q3V7E8Z4Y6X2W0T9S8090"}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8005", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8004", "kind": "started", "call": 0}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8006", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8005", "kind": "started", "call": 1}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8007", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8006", "kind": "result", "call": 1, "result": {"type": "tool_result", "call_id": "b", "output": "two", "is_error": false}, "files": {"read": ["paper.txt"], "changed": ["notes.md"]}}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8008", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8007", "kind": "result", "call": 0, "result": {"type": "tool_result", "call_id": "a", "output": "one", "is_error": true}}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8009", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8008", "kind": "compacted", "moment": "after_turn", "context": [{"role": "user", "model": null, "content": [{"type": "text", "text": "summary"}]}]}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8010", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8009", "kind": "pin", "model": "acme/small"}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8011", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8010", "kind": "message", "message": {"role": "user", "model": null, "content": [{"type": "text", "text": "and then"}]}, "imported": true}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8012", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8011", "kind": "message", "message": {"role": "user", "model": null, "content": [{"type": "text", "text": "odd"}]}}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8013", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8012", "kind": "repaired", "keep": 4, "messages": [{"role": "user", "model": null, "content": [{"type": "text", "text": "mended"}]}], "context": [{"role": "user", "model": null, "content": [{"type": "text", "text": "summary"}]}, {"role": "user", "model": null, "content": [{"type": "text", "text": "mended"}]}]}
+{"id": "01KD5Q3V7E8Z4Y6X2W0T9S8014", "parent": "01KD5Q3V7E8Z4Y6X2W0T9S8013", "kind": "message", "message": {"role": "assistant", "model": "acme/large", "content": [{"type": "text", "text": "done"}]}, "tokens": 77, "step": "01KD5Q3V7E8Z4Y6X2W0T9S8091"}

@@ -2,4 +2,4 @@
 
 mod tool;
 
-pub use tool::{BoxFuture, Progress, Tool, ToolContext, ToolFault, ToolOutput};
+pub use tool::{Artefact, BoxFuture, Progress, Tool, ToolContext, ToolFault, ToolOutput};

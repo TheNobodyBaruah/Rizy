@@ -131,6 +131,7 @@ impl Ledger {
             model: model.clone(),
             stage: stage.into(),
             usd,
+            under_way: false,
         })
     }
 
@@ -176,18 +177,25 @@ impl Spend {
     }
 }
 
-/// Money set aside for one request. Dropping it returns the money.
+/// Money set aside for one request. Dropping it returns the money, unless the request is under
+/// way: what that will cost is unknown, so it is charged in full.
 #[derive(Debug)]
 pub struct Reservation {
     ledger: Arc<Ledger>,
     model: ModelId,
     stage: String,
     usd: f64,
+    under_way: bool,
 }
 
 impl Reservation {
     /// Records what the request really cost.
-    pub fn settle(self, usd: f64) {
+    pub fn settle(mut self, usd: f64) {
+        self.under_way = false;
+        self.charge(usd);
+    }
+
+    fn charge(&self, usd: f64) {
         let mut accounts = self.ledger.lock();
         for (_, account) in &self.ledger.budgets {
             accounts[*account].spent.add(&self.model, &self.stage, usd);
@@ -199,10 +207,18 @@ impl Reservation {
         let usd = self.usd;
         self.settle(usd);
     }
+
+    /// Says whether the provider may be working on the request.
+    pub(crate) fn under_way(&mut self, under_way: bool) {
+        self.under_way = under_way;
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if self.under_way {
+            self.charge(self.usd);
+        }
         let mut accounts = self.ledger.lock();
         for (_, account) in &self.ledger.budgets {
             accounts[*account]

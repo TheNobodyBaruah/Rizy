@@ -1,3 +1,4 @@
+use harness_types::ContentHash;
 use serde_json::Value;
 use std::pin::Pin;
 use tokio::sync::mpsc;
@@ -14,6 +15,9 @@ pub trait Tool: Send + Sync {
     /// What it does, for the model.
     fn description(&self) -> &str;
 
+    /// Its version, for the provenance of what it makes. Change it whenever results can differ.
+    fn version(&self) -> &str;
+
     /// JSON Schema of its arguments. Arguments are checked against it before [`Self::run`].
     fn input_schema(&self) -> Value;
 
@@ -25,6 +29,12 @@ pub trait Tool: Send + Sync {
     /// What this call changes, such as file paths. Calls that name the same resource run one
     /// after another, in the order the model made them.
     fn resources(&self, _arguments: &Value) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// What this call reads, such as file paths, named as in [`Self::resources`]. It waits for
+    /// earlier calls that change them. The agent keeps a list of what it has read and changed.
+    fn reads(&self, _arguments: &Value) -> Vec<String> {
         Vec::new()
     }
 
@@ -54,6 +64,22 @@ pub struct ToolOutput {
     /// Whether this result completes the whole job. The run ends without asking the model again
     /// if every call in the batch succeeded and says so.
     pub finishes: bool,
+    /// What the call made, already in the content store. The agent records where each came from
+    /// and tells the model its identifier. Nothing is recorded for a failed call.
+    pub artefacts: Vec<Artefact>,
+}
+
+/// Something a tool made that others can build on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Artefact {
+    /// The content's address.
+    pub content: ContentHash,
+    /// Identifiers of the artefacts it was made from. Leave none out.
+    pub parents: Vec<ContentHash>,
+    /// Every setting that affects the result, defaults included.
+    pub settings: Value,
+    /// What it is for.
+    pub why: String,
 }
 
 impl ToolOutput {
@@ -63,6 +89,7 @@ impl ToolOutput {
             text: text.into(),
             is_error: false,
             finishes: false,
+            artefacts: Vec::new(),
         }
     }
 
@@ -72,6 +99,13 @@ impl ToolOutput {
             is_error: true,
             ..Self::text(text)
         }
+    }
+
+    /// Adds something the call made.
+    #[must_use]
+    pub fn with_artefact(mut self, artefact: Artefact) -> Self {
+        self.artefacts.push(artefact);
+        self
     }
 
     /// Marks the job as complete.

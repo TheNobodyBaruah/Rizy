@@ -1,0 +1,295 @@
+use crate::{StoreError, error::io_error, session::create_folder};
+use harness_types::Id;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde_json::Value;
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const VERSION: i64 = 1;
+
+/// Live state that several processes of the user share: jobs, the audit log and the candidate
+/// ledger. Only the harness opens it; tools in sandboxes ask the harness.
+#[derive(Debug)]
+pub struct Database {
+    connection: Mutex<Connection>,
+}
+
+/// One line of the audit log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    /// When, in milliseconds since 1970.
+    pub at_ms: i64,
+    /// Who.
+    pub actor: String,
+    /// Did what.
+    pub action: String,
+    /// The particulars.
+    pub detail: Value,
+}
+
+/// A long-running job that this process has claimed.
+#[derive(Clone, Debug)]
+pub struct Job {
+    /// Which job.
+    pub id: Id,
+    /// What it works on.
+    pub input: Value,
+    /// Where an earlier holder got to.
+    pub checkpoint: Option<Value>,
+    /// How often it has been claimed. More than 1 means that an earlier holder did not finish.
+    pub attempt: i64,
+    /// Proves the claim.
+    pub lease: JobLease,
+}
+
+/// The right to work on a job, until it runs out.
+#[derive(Clone, Debug)]
+pub struct JobLease(pub(crate) Lease);
+
+#[derive(Clone, Debug)]
+pub struct Lease {
+    pub row: i64,
+    pub attempt: i64,
+}
+
+impl Database {
+    /// Opens or creates the database.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the file cannot be used, is from a newer version, or is on a
+    /// file system that cannot hold it safely.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(folder) = path.parent() {
+            create_folder(folder).map_err(|error| io_error(folder, error))?;
+        }
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(10))?;
+        let mode = write_ahead(&connection)?;
+        if mode != "wal" {
+            return Err(StoreError::UnsafeLocation { path: path.into() });
+        }
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = setup.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > VERSION {
+            let found = version.to_string();
+            return Err(StoreError::NewerVersion {
+                path: path.into(),
+                found,
+            });
+        }
+        if version == 0 {
+            setup.execute_batch(include_str!("schema.sql"))?;
+            setup.pragma_update(None, "user_version", VERSION)?;
+        }
+        setup.commit()?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    /// Looks for damage.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Table`] if there is any.
+    pub fn check(&self) -> Result<(), StoreError> {
+        let connection = self.lock();
+        let found: String =
+            connection.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
+        if found == "ok" {
+            Ok(())
+        } else {
+            Err(StoreError::Table(found))
+        }
+    }
+
+    /// Adds a line to the audit log, which nothing can change afterwards.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if it could not be written.
+    pub fn audit(&self, actor: &str, action: &str, detail: &Value) -> Result<(), StoreError> {
+        self.lock().execute(
+            "INSERT INTO audit (at_ms, actor, action, detail) VALUES (?, ?, ?, ?)",
+            params![now(), actor, action, detail.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The audit log, oldest first.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if it cannot be read.
+    pub fn audit_log(&self) -> Result<Vec<AuditEntry>, StoreError> {
+        let connection = self.lock();
+        let mut entries =
+            connection.prepare("SELECT at_ms, actor, action, detail FROM audit ORDER BY id")?;
+        let entries = entries.query_map([], |row| {
+            let (at_ms, actor, action) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            Ok(AuditEntry {
+                at_ms,
+                actor,
+                action,
+                detail: json(row, 3)?,
+            })
+        })?;
+        Ok(entries.collect::<Result<_, _>>()?)
+    }
+
+    /// Queues a job for whoever claims jobs of this kind.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if it could not be written.
+    pub fn add_job(&self, kind: &str, input: &Value) -> Result<Id, StoreError> {
+        let id = Id::generate();
+        self.lock().execute(
+            "INSERT INTO job (id, kind, input) VALUES (?, ?, ?)",
+            params![id.to_string(), kind, input.to_string()],
+        )?;
+        Ok(id)
+    }
+
+    /// Claims the oldest unfinished job of a kind that nobody holds: one that is new, or whose
+    /// holder died or stalled. Call this on startup to resume what was interrupted. The claim
+    /// lasts for `time` unless it is renewed.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the database fails.
+    pub fn claim_job(&self, kind: &str, time: Duration) -> Result<Option<Job>, StoreError> {
+        let job = self.lock().query_row(
+            "UPDATE job SET attempt = attempt + 1, held_until_ms = ?1 WHERE row = (
+                 SELECT row FROM job WHERE kind = ?2 AND result IS NULL AND held_until_ms <= ?3
+                 ORDER BY row LIMIT 1
+             ) RETURNING row, attempt, id, input, checkpoint",
+            params![until(time), kind, now()],
+            |row| {
+                let lease = Lease {
+                    row: row.get(0)?,
+                    attempt: row.get(1)?,
+                };
+                let checkpoint = row.get::<_, Option<String>>(4)?;
+                Ok(Job {
+                    attempt: lease.attempt,
+                    lease: JobLease(lease),
+                    id: row
+                        .get::<_, String>(2)?
+                        .parse()
+                        .map_err(|error| unreadable(2, error))?,
+                    input: json(row, 3)?,
+                    checkpoint: checkpoint.map(|_| json(row, 4)).transpose()?,
+                })
+            },
+        );
+        Ok(job.optional()?)
+    }
+
+    /// Notes how far a job has got, for whoever resumes it.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::LeaseLost`] if someone else has the job now. Stop working then.
+    pub fn checkpoint_job(&self, lease: &JobLease, state: &Value) -> Result<(), StoreError> {
+        self.change_job(lease, "checkpoint = ?3", &state.to_string())
+    }
+
+    /// Holds a job for `time` from now.
+    ///
+    /// # Errors
+    /// As [`Self::checkpoint_job`].
+    pub fn renew_job(&self, lease: &JobLease, time: Duration) -> Result<(), StoreError> {
+        self.change_job(lease, "held_until_ms = ?3", &until(time))
+    }
+
+    /// Finishes a job, whether it worked or not.
+    ///
+    /// # Errors
+    /// As [`Self::checkpoint_job`].
+    pub fn finish_job(&self, lease: &JobLease, result: &Value) -> Result<(), StoreError> {
+        self.change_job(lease, "result = ?3", &result.to_string())
+    }
+
+    /// What a finished job returned.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if there is no such job.
+    pub fn job_result(&self, id: Id) -> Result<Option<Value>, StoreError> {
+        let connection = self.lock();
+        let query = "SELECT result FROM job WHERE id = ?";
+        Ok(connection.query_row(query, [id.to_string()], |row| {
+            let result = row.get::<_, Option<String>>(0)?;
+            result.map(|_| json(row, 0)).transpose()
+        })?)
+    }
+
+    fn change_job(
+        &self,
+        JobLease(lease): &JobLease,
+        change: &str,
+        value: &dyn rusqlite::ToSql,
+    ) -> Result<(), StoreError> {
+        held(self.lock().execute(
+            &format!("UPDATE job SET {change} WHERE row = ?1 AND attempt = ?2 AND result IS NULL"),
+            params![lease.row, lease.attempt, value],
+        )?)
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Checks that a change by a lease's holder went through.
+pub fn held(changed: usize) -> Result<(), StoreError> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::LeaseLost)
+    }
+}
+
+/// Switching a new file over fails at once, without waiting, if another process is doing it.
+fn write_ahead(connection: &Connection) -> rusqlite::Result<String> {
+    let mut tries = 0;
+    loop {
+        let mode =
+            connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0));
+        match mode {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && tries < 100 =>
+            {
+                tries += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            mode => return mode,
+        }
+    }
+}
+
+pub fn now() -> i64 {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
+pub fn until(time: Duration) -> i64 {
+    now().saturating_add(i64::try_from(time.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn json(row: &Row<'_>, column: usize) -> rusqlite::Result<Value> {
+    let text = row.get::<_, String>(column)?;
+    serde_json::from_str(&text).map_err(|error| unreadable(column, error))
+}
+
+fn unreadable(
+    column: usize,
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> rusqlite::Error {
+    let kind = rusqlite::types::Type::Text;
+    rusqlite::Error::FromSqlConversionFailure(column, kind, Box::new(error))
+}
