@@ -94,6 +94,7 @@ fn run(command: Route) -> Result<u8, String> {
                 session: None,
                 role: args.role,
                 producer: args.producer,
+                spent: Vec::new(),
             });
             if args.json {
                 let json = serde_json::to_string_pretty(&decision).map_err(|e| e.to_string())?;

@@ -508,3 +508,52 @@ fn the_explanation_and_the_record_come_from_the_decision() {
     assert_eq!(record["outcome"]["Ok"]["scope"], "workspace_policy");
     assert_eq!(record["considered"][0][0], "per_call");
 }
+
+#[test]
+fn a_spent_model_is_skipped_only_where_the_rule_says_so() {
+    let rule = |extra: &str| {
+        format!("[[rule]]\nname = \"r\"\nstage = [\"plan\"]\nprefer = \"acme/large\"\n{extra}")
+    };
+    let spent = Ask {
+        spent: vec!["acme/large".parse().unwrap()],
+        ..ask("plan")
+    };
+    let refusal = router(USER, &rule("")).resolve(&spent).outcome.unwrap_err();
+    assert!(matches!(
+        refusal,
+        Refusal::BudgetSpent {
+            scope: Scope::WorkspacePolicy,
+            ..
+        }
+    ));
+
+    let decision = router(USER, &rule("budget_fallthrough = true\n")).resolve(&spent);
+    assert_eq!(
+        (scope(&decision), model(&decision).as_str()),
+        (Scope::UserDefault, "zeta/large")
+    );
+    let skipped = decision
+        .considered
+        .last()
+        .map(|(scope, why)| (*scope, why.contains("budget")));
+    assert_eq!(skipped, Some((Scope::WorkspacePolicy, true)));
+
+    // Choosing among several simply leaves the spent one out.
+    let family = Ask {
+        per_call: pin("acme/*"),
+        ..spent
+    };
+    assert_eq!(model(&router("", "").resolve(&family)), "acme/small");
+}
+
+#[test]
+fn validate_reports_budgets_that_limit_nothing() {
+    let user = "[budget]\ncampaign_usd = 5.0\nper_model.\"acme/large\".usd = 1.0\nper_model.\"acme/hgue\".usd = 1.0\n";
+    let problems = router(user, "").validate();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let text = problems[0].to_string();
+    assert!(
+        text.contains("line 4") && text.contains("acme/hgue"),
+        "{text}"
+    );
+}

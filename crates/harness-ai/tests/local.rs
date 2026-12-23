@@ -79,3 +79,37 @@ async fn a_local_server_is_found_used_and_missed_cleanly() {
     let error = provider.stream(&request, send).await.unwrap_err();
     assert!(matches!(error, ProviderError::Unreachable(_)), "{error}");
 }
+
+#[tokio::test]
+async fn a_server_that_hangs_up_is_told_apart_from_one_that_is_not_there() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 65536];
+        assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+    });
+    let endpoint = harness_ai::Endpoint {
+        name: "local".into(),
+        format: harness_ai::WireFormat::OpenaiCompatible,
+        base_url: url,
+        api_key_env: None,
+        local: true,
+    };
+    let model = harness_ai::ModelDescriptor {
+        id: "local/m".parse().unwrap(),
+        capabilities: Default::default(),
+        context_window: 4096,
+        usd_per_mtok_in: 0.0,
+        usd_per_mtok_out: 0.0,
+    };
+    let request = Scenario::Text.request(&model);
+    let transport = Arc::new(HttpTransport::new().unwrap());
+    let provider = HttpProvider::new(endpoint, None, vec![model], transport).unwrap();
+    let (send, _receive) = mpsc::channel(10);
+    let error = provider.stream(&request, send.clone()).await.unwrap_err();
+    assert!(matches!(error, ProviderError::NoReply(_)), "{error}");
+    server.await.unwrap();
+    let error = provider.stream(&request, send).await.unwrap_err();
+    assert!(matches!(error, ProviderError::Unreachable(_)), "{error}");
+}

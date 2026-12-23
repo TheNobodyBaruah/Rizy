@@ -67,7 +67,10 @@ fn recorded(request: HttpRequest) -> Request {
 impl Transport for Replaying {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Sent> {
         let sent = match self.0.lock().unwrap().send(&recorded(request)) {
-            Err(error) => Err(TransportError(error.to_string())),
+            Err(error) => Err(TransportError {
+                message: error.to_string(),
+                sent: false,
+            }),
             Ok(response) => {
                 let chunks = response
                     .chunks

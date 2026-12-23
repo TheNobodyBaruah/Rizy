@@ -1,5 +1,5 @@
 use crate::{
-    DataClass, Need, Pin, Policy,
+    Budget, DataClass, Need, Pin, Policy,
     policy::{Rule, STAGES},
 };
 use harness_ai::{Capability, Catalogue, ModelDescriptor, ModelId};
@@ -54,6 +54,8 @@ pub struct Ask {
     pub role: Option<String>,
     /// The model whose work is being reviewed.
     pub producer: Option<ModelId>,
+    /// Models whose own budget cannot cover this request.
+    pub spent: Vec<ModelId>,
 }
 
 /// The chosen model.
@@ -115,6 +117,19 @@ pub enum Refusal {
         /// The rule that protects it.
         rule: String,
     },
+    /// Every model that fits what was asked for has used up its budget.
+    #[error(
+        "{scope} asks for {wanted}, and the budget is spent for {}",
+        join(models)
+    )]
+    BudgetSpent {
+        /// What was asked for.
+        wanted: String,
+        /// Who asked for it.
+        scope: Scope,
+        /// The models.
+        models: Vec<ModelId>,
+    },
     /// No permitted model meets the requirements.
     #[error("{}", unmet(wanted, *scope, candidates))]
     Unmet {
@@ -125,6 +140,14 @@ pub enum Refusal {
         /// Every model that fits what was asked for, and what it lacks.
         candidates: Vec<Shortfall>,
     },
+}
+
+fn join(models: &[ModelId]) -> String {
+    models
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn unmet(wanted: &str, scope: Scope, candidates: &[Shortfall]) -> String {
@@ -240,6 +263,7 @@ struct Limits<'a> {
     protected_by: Option<&'a str>,
     /// The vendor whose work is being reviewed.
     avoid: Option<&'a str>,
+    spent: &'a [ModelId],
 }
 
 impl Router {
@@ -255,6 +279,12 @@ impl Router {
             user,
             workspace,
         }
+    }
+
+    /// The spending limits of both policy files. All of them apply.
+    #[must_use]
+    pub fn budgets(&self) -> [&Budget; 2] {
+        [&self.user.budget, &self.workspace.budget]
     }
 
     /// Chooses a model, or refuses. Makes no network call.
@@ -323,56 +353,85 @@ impl Router {
             (Scope::WorkspacePolicy, named(workspace, &self.workspace)),
             (Scope::UserDefault, named(user, &self.user)),
         ];
-        let (mut scope, mut pin) = (Scope::AutoRoute, None);
-        for (candidate, named) in scopes {
-            if named.is_some() {
-                (scope, pin) = (candidate, named);
+        // The rule that governs the turn, whoever chooses the model.
+        let governing = workspace.or(user);
+        decision.rule = governing.map(|rule| name(rule).into());
+        let falls_through = governing.is_some_and(|rule| rule.budget_fallthrough);
+        let asked = decision.require.clone();
+        for (scope, pin) in scopes.into_iter().chain([(Scope::AutoRoute, None)]) {
+            if pin.is_none() && scope != Scope::AutoRoute {
+                decision.considered.push((scope, "unset".into()));
+                continue;
+            }
+            // The user's rule applies as well if it is the one that names the model.
+            let chose = match scope {
+                Scope::WorkspacePolicy => workspace.filter(|rule| rule.prefer.is_some()),
+                Scope::UserDefault => user.filter(|rule| rule.prefer.is_some()),
+                _ => None,
+            };
+            decision.require.clone_from(&asked);
+            for need in [governing, chose]
+                .into_iter()
+                .flatten()
+                .flat_map(|rule| &rule.require)
+            {
+                if !decision.require.contains(need) {
+                    decision.require.push(*need);
+                }
+            }
+            let limits = Limits {
+                stage,
+                data_class: ask.data_class,
+                needs: decision.require.clone(),
+                // The rule's price limit binds the harness, not a choice the user made elsewhere.
+                max_out: price(if scope == Scope::AutoRoute {
+                    governing
+                } else {
+                    chose
+                }),
+                protected_by: self.protection(stage, ask.data_class),
+                avoid: governing
+                    .filter(|rule| rule.different_family)
+                    .and(ask.producer.as_ref())
+                    .map(ModelId::vendor),
+                spent: &ask.spent,
+            };
+            let mut outcome = self.choose(pin.as_ref(), scope, limits, governing);
+            if let Ok(choice) = &mut outcome {
+                choice.rule = chose.map(|rule| name(rule).into());
+                if let Some(why) = role.and_then(|role| role.reason.as_ref())
+                    && scope == Scope::Role
+                {
+                    choice.reason = format!("{} ({why})", choice.reason);
+                }
+            }
+            let spent = matches!(outcome, Err(Refusal::BudgetSpent { .. }));
+            decision.outcome = outcome;
+            if !(spent && falls_through) || scope == Scope::AutoRoute {
                 break;
             }
-            decision.considered.push((candidate, "unset".into()));
+            decision
+                .considered
+                .push((scope, "its budget is spent".into()));
         }
+        decision
+    }
 
-        // The rule that governs the turn, and the user's rule as well if that chose the model.
-        let governing = workspace.or(user);
-        let chose = match scope {
-            Scope::WorkspacePolicy => workspace.filter(|rule| rule.prefer.is_some()),
-            Scope::UserDefault => user.filter(|rule| rule.prefer.is_some()),
-            _ => None,
-        };
-        decision.rule = governing.map(|rule| name(rule).into());
-        for need in [governing, chose]
-            .into_iter()
-            .flatten()
-            .flat_map(|rule| &rule.require)
-        {
-            if !decision.require.contains(need) {
-                decision.require.push(*need);
-            }
-        }
-        let price = |rule: Option<&Rule>| Some(*rule?.max_cost_per_mtok_out.as_ref()?.get_ref());
-        let limits = Limits {
-            stage,
-            data_class: ask.data_class,
-            needs: decision.require.clone(),
-            // The rule's price limit binds the harness, not a choice the user made elsewhere.
-            max_out: price(if scope == Scope::AutoRoute {
-                governing
-            } else {
-                chose
-            }),
-            protected_by: self.protection(stage, ask.data_class),
-            avoid: governing
-                .filter(|rule| rule.different_family)
-                .and(ask.producer.as_ref())
-                .map(ModelId::vendor),
-        };
+    /// Applies one scope's pin, falling back only where a downgrade is allowed.
+    fn choose(
+        &self,
+        pin: Option<&Pin>,
+        scope: Scope,
+        limits: Limits<'_>,
+        governing: Option<&Rule>,
+    ) -> Result<Choice, Refusal> {
         let downgrade = governing
             .and_then(|rule| rule.allow_downgrade)
             .or(self.workspace.defaults.allow_downgrade)
             .or(self.user.defaults.allow_downgrade)
             .unwrap_or(false);
-        let selected = self.select(pin.as_ref(), scope, &limits);
-        let (selected, downgraded_from) = match (selected, &pin) {
+        let mut downgraded_from = None;
+        let (model, reason) = match (self.select(pin, scope, &limits), pin) {
             // A ceiling is a limit, so there is nothing to fall back to.
             (Err(refusal @ Refusal::Unmet { .. }), Some(wanted))
                 if downgrade && !matches!(wanted, Pin::Ceiling(_)) =>
@@ -381,35 +440,29 @@ impl Router {
                     max_out: price(governing),
                     ..limits
                 };
-                match self.select(None, scope, &limits) {
-                    Ok((model, why)) => (
-                        Ok((model, format!("{refusal}; fell back to the {why}"))),
-                        Some(wanted),
-                    ),
-                    Err(_) => (Err(refusal), None),
-                }
+                let Ok((model, why)) = self.select(None, scope, &limits) else {
+                    return Err(refusal);
+                };
+                downgraded_from = Some(wanted.to_string());
+                (model, format!("{refusal}; fell back to the {why}"))
             }
-            (selected, _) => (selected, None),
+            (selected, _) => selected?,
         };
-        decision.outcome = selected.map(|(model, reason)| Choice {
+        Ok(Choice {
             model: model.id.clone(),
             scope,
-            rule: chose.map(|rule| name(rule).into()),
-            reason: match role.and_then(|role| role.reason.as_ref()) {
-                Some(why) if scope == Scope::Role => format!("{reason} ({why})"),
-                _ => reason,
-            },
-            downgraded_from: downgraded_from.map(ToString::to_string),
+            rule: None,
+            reason,
+            downgraded_from,
             usd_per_mtok_in: model.usd_per_mtok_in,
             usd_per_mtok_out: model.usd_per_mtok_out,
-        });
-        decision
+        })
     }
 
     /// Reports rules and pins that can never take effect with the configured models.
     #[must_use]
     pub fn validate(&self) -> Vec<Problem> {
-        let mut problems = Vec::new();
+        let (mut problems, mut budgets) = (Vec::new(), Vec::new());
         for (origin, policy, scope) in [
             (Origin::User, &self.user, Scope::UserDefault),
             (Origin::Workspace, &self.workspace, Scope::WorkspacePolicy),
@@ -451,9 +504,27 @@ impl Router {
                         .map(|usd| *usd.get_ref()),
                     protected_by: rule.local_only.then(|| name(rule)),
                     avoid: None,
+                    spent: &[],
                 };
                 if let Err(refusal) = self.select(Some(pin.get_ref()), scope, &limits) {
                     report(pin.span(), format!("rule {}: {refusal}", name(rule)));
+                }
+            }
+            for (model, line) in &policy.model_budgets {
+                if !self
+                    .catalogue
+                    .models
+                    .iter()
+                    .any(|known| known.id.to_string() == *model)
+                {
+                    let message = format!(
+                        "the budget for {model:?} limits nothing: no configured model has that name"
+                    );
+                    budgets.push(Problem {
+                        origin,
+                        line: *line,
+                        message,
+                    });
                 }
             }
             let roles = policy
@@ -468,12 +539,14 @@ impl Router {
                     max_out: None,
                     protected_by: None,
                     avoid: None,
+                    spent: &[],
                 };
                 if let Err(refusal) = self.select(Some(pin.get_ref()), scope, &limits) {
                     report(pin.span(), refusal.to_string());
                 }
             }
         }
+        problems.append(&mut budgets);
         problems.sort_by_key(|problem| (problem.origin == Origin::Workspace, problem.line));
         problems
     }
@@ -562,6 +635,15 @@ impl Router {
                 });
             }
         }
+        if !members.is_empty() && members.iter().all(|model| limits.spent.contains(&model.id)) {
+            let models = members.iter().map(|model| model.id.clone()).collect();
+            return Err(Refusal::BudgetSpent {
+                wanted: wanted(),
+                scope,
+                models,
+            });
+        }
+        members.retain(|model| !limits.spent.contains(&model.id));
         let (mut qualified, mut candidates) = (Vec::new(), Vec::new());
         for model in members {
             let lacks = shortfall(model, pin, limits);
@@ -700,6 +782,10 @@ fn pick<'a>(
         }
     }
     best
+}
+
+fn price(rule: Option<&Rule>) -> Option<f64> {
+    Some(*rule?.max_cost_per_mtok_out.as_ref()?.get_ref())
 }
 
 fn name(rule: &Rule) -> &str {

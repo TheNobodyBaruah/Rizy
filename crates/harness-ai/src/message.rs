@@ -81,6 +81,24 @@ pub struct Message {
     pub content: Vec<Content>,
 }
 
+impl Message {
+    /// A message from the user.
+    #[must_use]
+    pub fn user(content: Vec<Content>) -> Self {
+        Self {
+            role: Role::User,
+            model: None,
+            content,
+        }
+    }
+}
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Self::user(vec![Content::Text { text: text.into() }])
+    }
+}
+
 /// A tool the model may call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {

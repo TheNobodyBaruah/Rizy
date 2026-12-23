@@ -110,9 +110,13 @@ pub enum ProviderError {
         /// The provider's explanation.
         message: String,
     },
-    /// The provider could not be reached.
+    /// The provider could not be reached. The request was not sent.
     #[error("the provider could not be reached: {0}")]
     Unreachable(String),
+    /// The request was sent, but no reply came. The provider may have worked on it, and may
+    /// charge for it.
+    #[error("the provider did not reply: {0}")]
+    NoReply(String),
     /// The provider's reply did not follow its own protocol.
     #[error("the provider sent a malformed reply: {0}")]
     Malformed(String),

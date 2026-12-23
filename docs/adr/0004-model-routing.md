@@ -10,8 +10,8 @@
 
 **`max_cost_per_mtok_out`** limits the rule's own choice, auto-routing and downgrades, but not a model the user pinned.
 
-**Additions to the documented policy form:** `prefer` under `[defaults]`, `different_family` on a rule, and `stages` for the user's own stages.
+**Additions to the documented policy form:** `prefer` under `[defaults]`, `different_family` and `budget_fallthrough` on a rule, and `stages` for the user's own stages.
 
 **Price stands in for strength** when a stage wants the strongest model, because nothing has been measured yet. A provider that publishes no price is listed at 0 and so ranks as weakest and cheapest.
 
-**Not here yet.** Budgets are read and checked but enforced by the kernel (FR-3.9). Watching the policy file, `ModelResolved` events and the audit log need the kernel and interfaces.
+**Not here yet.** Watching the policy file and the audit log come with the interfaces and the trace store. Budgets are enforced by the core (see decision 5), and `route validate` reports a budget for a model that is not configured.

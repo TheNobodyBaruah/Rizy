@@ -1,0 +1,31 @@
+# Made-up providers for the core's tests.
+[[provider]]
+name = "acme"
+format = "openai_compatible"
+base_url = "https://acme.test/v1"
+
+[[provider]]
+name = "zeta"
+format = "openai_compatible"
+base_url = "https://zeta.test/v1"
+
+[[model]]
+id = "acme/large"
+capabilities = ["tools", "reasoning"]
+context_window = 100000
+usd_per_mtok_in = 0
+usd_per_mtok_out = 100
+
+[[model]]
+id = "acme/small"
+capabilities = ["tools"]
+context_window = 100000
+usd_per_mtok_in = 0
+usd_per_mtok_out = 10
+
+[[model]]
+id = "zeta/vision"
+capabilities = ["vision"]
+context_window = 100000
+usd_per_mtok_in = 0
+usd_per_mtok_out = 1

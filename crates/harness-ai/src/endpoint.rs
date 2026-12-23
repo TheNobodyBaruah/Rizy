@@ -109,11 +109,15 @@ impl HttpProvider {
         let model = model.ok_or_else(|| ProviderError::UnknownModel(request.model.clone()))?;
         let mut out = Assembler::new(model.id.clone(), events);
         let mut response = tokio::select! {
-            response = self.transport.send(self.request(model, request)) => {
-                response.map_err(|error| ProviderError::Unreachable(error.0))?
-            }
-            () = out.closed() => return Ok(out.abort(Interrupted::ConsumerGone, None)),
-        };
+                   response = self.transport.send(self.request(model, request)) => {
+                       response.map_err(|error| if error.sent {
+        ProviderError::NoReply(error.message)
+        } else {
+        ProviderError::Unreachable(error.message)
+        })?
+                   }
+                   () = out.closed() => return Ok(out.abort(Interrupted::ConsumerGone, None)),
+               };
         if response.status != 200 {
             return Err(refusal(&mut response).await);
         }
