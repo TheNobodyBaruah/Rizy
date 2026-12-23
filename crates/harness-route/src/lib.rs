@@ -8,8 +8,9 @@ mod pin;
 mod policy;
 mod router;
 
+pub use harness_ai::DataClass;
 pub use pin::{InvalidPin, Need, Pin};
-pub use policy::{Budget, DataClass, ModelBudget, Policy, PolicyError};
+pub use policy::{Budget, ModelBudget, Policy, PolicyError};
 pub use router::{Ask, Choice, Decision, Origin, Problem, Refusal, Router, Scope, Shortfall};
 
 /// The model descriptors and endpoints that routing chooses from.

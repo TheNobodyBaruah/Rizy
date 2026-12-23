@@ -16,6 +16,20 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Others rely on published trace formats. A change needs a new version with its own files.
+      - name: Published trace formats are unchanged
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          changed=$(git diff --name-only --diff-filter=MDR "origin/$BASE...HEAD" -- docs/schemas crates/harness-trace/tests/fixtures)
+          if [ -n "$changed" ]; then
+            echo "These files are published and must not change:" >&2
+            echo "$changed" >&2
+            exit 1
+          fi
       - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
       - run: cargo fetch --locked
       - run: cargo fmt --all --check

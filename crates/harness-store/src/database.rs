@@ -9,7 +9,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: i64 = 1;
+/// Each version adds one script. Released scripts never change.
+const VERSIONS: [&str; 2] = [include_str!("schema.sql"), include_str!("trace_index.sql")];
 
 /// Live state that several processes of the user share: jobs, the audit log and the candidate
 /// ledger. Only the harness opens it; tools in sandboxes ask the harness.
@@ -73,18 +74,24 @@ impl Database {
             return Err(StoreError::UnsafeLocation { path: path.into() });
         }
         connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = setup.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > VERSION {
+        let done = usize::try_from(version)
+            .ok()
+            .and_then(|version| VERSIONS.get(version..));
+        let Some(missing) = done else {
             let found = version.to_string();
             return Err(StoreError::NewerVersion {
                 path: path.into(),
                 found,
             });
+        };
+        for script in missing {
+            setup.execute_batch(script)?;
         }
-        if version == 0 {
-            setup.execute_batch(include_str!("schema.sql"))?;
-            setup.pragma_update(None, "user_version", VERSION)?;
+        if !missing.is_empty() {
+            setup.pragma_update(None, "user_version", VERSIONS.len())?;
         }
         setup.commit()?;
         Ok(Self {

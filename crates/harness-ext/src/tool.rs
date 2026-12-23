@@ -154,6 +154,12 @@ impl ToolContext {
         }
     }
 
+    /// The provider's identifier for the call. It can repeat, also within one answer.
+    #[must_use]
+    pub fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
     /// Shows progress to the user at once. Waits while the reader is behind.
     pub async fn report(&self, text: impl Into<String>) {
         let progress = Progress {

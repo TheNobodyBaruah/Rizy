@@ -322,3 +322,21 @@ fn a_known_structure_cannot_be_called_novel() {
     assert!(matches!(check(&[&absent, &down]), Novelty::Unknown { .. }));
     assert!(matches!(check(&[]), Novelty::Unknown { .. }));
 }
+
+#[test]
+fn a_database_from_an_older_version_is_brought_up_to_date() {
+    let (dir, _) = scratch();
+    let path = dir.path().join("old.db");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(include_str!("../src/schema.sql"))
+        .unwrap();
+    raw.execute("INSERT INTO audit VALUES (1, 5, 'user', 'did', 'null')", [])
+        .unwrap();
+    raw.pragma_update(None, "user_version", 1).unwrap();
+    drop(raw);
+    for _ in 0..2 {
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.audit_log().unwrap().len(), 1);
+        assert!(db.indexed_files().unwrap().is_empty());
+    }
+}

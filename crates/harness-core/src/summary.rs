@@ -3,10 +3,12 @@
 use crate::{
     CancellationToken, Compactor, Config, ContextView, Files, Identity, Moment, Outcome,
     event::Emitter,
+    recording::ending,
     request::{Client, Job, estimate, estimate_all, tokens},
 };
 use harness_ai::{BoxFuture, Content, Message, Role, StopReason};
 use harness_route::Ask;
+use harness_trace::{Begin, Id, TraceError};
 use std::{fmt::Write, time::Duration};
 use tokio::sync::mpsc;
 
@@ -70,13 +72,28 @@ impl Summarizer {
             tokens: estimate_all(&prompt) + tokens(INSTRUCTIONS.len()),
             max_output_tokens: MAX_SUMMARY_TOKENS,
             can_shorten: false,
+            tracer: view.tracer,
         };
         // Nobody listens: the summary is not part of the conversation. Being dropped is what
         // cancels it, and the ledger then charges the request in full.
         let (nobody, never) = (mpsc::channel(1).0, CancellationToken::new());
         let mut out = Emitter::new(nobody, Identity::root(), never.clone(), Duration::ZERO);
+        let begin = Begin {
+            step: Id::generate(),
+            turn: 0,
+            data_class: view.data_class,
+            branch: None,
+        };
+        let unrecorded = |error: TraceError| error.to_string();
+        view.tracer.begin(begin).map_err(unrecorded)?;
         let answer = self.client.ask(job, &never, &mut out).await;
-        let answer = answer.map_err(|outcome| explain(&outcome))?;
+        let ended = ending(&answer);
+        let answer = answer.map_err(|outcome| explain(&outcome));
+        if let Err(reason) = &answer {
+            view.tracer.error(reason);
+        }
+        view.tracer.finish(ended).map_err(unrecorded)?;
+        let answer = answer?;
         let mut summary = String::new();
         for content in &answer.completion.content {
             if let Content::Text { text } = content {

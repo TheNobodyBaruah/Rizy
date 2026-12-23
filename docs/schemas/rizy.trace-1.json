@@ -1,0 +1,1312 @@
+{
+  "$defs": {
+    "Agent": {
+      "description": "An agent.",
+      "properties": {
+        "depth": {
+          "description": "How many agents are above it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "description": "Identifies it.",
+          "type": "string"
+        },
+        "role": {
+          "description": "Its role in a team.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "depth"
+      ],
+      "type": "object"
+    },
+    "Approval": {
+      "description": "A decision by the user.",
+      "properties": {
+        "action": {
+          "description": "The kind of action.",
+          "type": "string"
+        },
+        "granted": {
+          "description": "The answer.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action",
+        "granted"
+      ],
+      "type": "object"
+    },
+    "Artefacts": {
+      "description": "Records of artefacts in the provenance manifest.",
+      "properties": {
+        "read": {
+          "description": "Used.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "written": {
+          "description": "Made.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "read",
+        "written"
+      ],
+      "type": "object"
+    },
+    "Block": {
+      "description": "One part of an answer.",
+      "oneOf": [
+        {
+          "description": "Output.",
+          "properties": {
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            },
+            "type": {
+              "const": "output",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reasoning.",
+          "properties": {
+            "signature": {
+              "$ref": "#/$defs/Signature",
+              "description": "The provider's proof of it."
+            },
+            "text": {
+              "description": "The readable part.",
+              "type": "string"
+            },
+            "type": {
+              "const": "reasoning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text",
+            "signature"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool call.",
+          "properties": {
+            "arguments": {
+              "description": "Its arguments.",
+              "type": "string"
+            },
+            "id": {
+              "description": "The provider's identifier for it.",
+              "type": "string"
+            },
+            "name": {
+              "description": "The tool.",
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "arguments"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Considered": {
+      "description": "A scope that did not decide.",
+      "properties": {
+        "result": {
+          "description": "Why it did not decide.",
+          "type": "string"
+        },
+        "scope": {
+          "description": "The scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "result"
+      ],
+      "type": "object"
+    },
+    "DataClass": {
+      "description": "How sensitive the data in a session is, from least to most.",
+      "oneOf": [
+        {
+          "const": "public",
+          "description": "Already published.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Not secret, but not published.",
+          "type": "string"
+        },
+        {
+          "const": "proprietary",
+          "description": "Owned by the user's employer or a partner.",
+          "type": "string"
+        }
+      ]
+    },
+    "Exit": {
+      "description": "How a tool call ended.",
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "It worked.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "It ran and failed.",
+          "type": "string"
+        },
+        {
+          "const": "not_run",
+          "description": "It was not run.",
+          "type": "string"
+        }
+      ]
+    },
+    "Graded": {
+      "description": "A verdict on a step, given during it or later (FR-5.6).",
+      "oneOf": [
+        {
+          "description": "A deterministic check.",
+          "properties": {
+            "kind": {
+              "const": "oracle",
+              "type": "string"
+            },
+            "oracle": {
+              "description": "The check.",
+              "type": "string"
+            },
+            "pass": {
+              "description": "Its result.",
+              "type": "boolean"
+            },
+            "version": {
+              "description": "The check's version.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "oracle",
+            "version",
+            "pass"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A score.",
+          "properties": {
+            "kind": {
+              "const": "rubric",
+              "type": "string"
+            },
+            "rubric": {
+              "description": "What was scored.",
+              "type": "string"
+            },
+            "rubric_version": {
+              "description": "The rubric's version.",
+              "type": "string"
+            },
+            "sample_size": {
+              "description": "How many samples it is the mean of.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "score": {
+              "description": "The score.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "rubric",
+            "rubric_version",
+            "score",
+            "sample_size"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person's opinion.",
+          "properties": {
+            "kind": {
+              "const": "human",
+              "type": "string"
+            },
+            "note": {
+              "description": "Their words.",
+              "type": "string"
+            },
+            "pass": {
+              "description": "Whether they accept the step, if they say so.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "note"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "at_ms": {
+          "description": "When, in milliseconds since 1970.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "grader": {
+          "description": "Who judged it.",
+          "type": "string"
+        },
+        "grader_version": {
+          "description": "The grader's version.",
+          "type": "string"
+        },
+        "schema": {
+          "description": "The format: `rizy.trace/1`.",
+          "type": "string"
+        },
+        "step_id": {
+          "description": "The step.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "step_id",
+        "grader",
+        "grader_version",
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "Judgement": {
+      "description": "What a grader says.",
+      "oneOf": [
+        {
+          "description": "A deterministic check.",
+          "properties": {
+            "kind": {
+              "const": "oracle",
+              "type": "string"
+            },
+            "oracle": {
+              "description": "The check.",
+              "type": "string"
+            },
+            "pass": {
+              "description": "Its result.",
+              "type": "boolean"
+            },
+            "version": {
+              "description": "The check's version.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "oracle",
+            "version",
+            "pass"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A score.",
+          "properties": {
+            "kind": {
+              "const": "rubric",
+              "type": "string"
+            },
+            "rubric": {
+              "description": "What was scored.",
+              "type": "string"
+            },
+            "rubric_version": {
+              "description": "The rubric's version.",
+              "type": "string"
+            },
+            "sample_size": {
+              "description": "How many samples it is the mean of.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "score": {
+              "description": "The score.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "rubric",
+            "rubric_version",
+            "score",
+            "sample_size"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person's opinion.",
+          "properties": {
+            "kind": {
+              "const": "human",
+              "type": "string"
+            },
+            "note": {
+              "description": "Their words.",
+              "type": "string"
+            },
+            "pass": {
+              "description": "Whether they accept the step, if they say so.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "note"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Level": {
+      "description": "How much is recorded (FR-5.1).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Nothing.",
+          "type": "string"
+        },
+        {
+          "const": "metadata",
+          "description": "Models, decisions, counts, times and tool names, but no content.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Also prompts, answers, reasoning, and tool arguments and results.",
+          "type": "string"
+        },
+        {
+          "const": "full+artifacts",
+          "description": "Also which artefacts were read and written.",
+          "type": "string"
+        }
+      ]
+    },
+    "Mode": {
+      "description": "The ways to replay a trajectory (FR-5.5).",
+      "oneOf": [
+        {
+          "const": "verify",
+          "description": "The harness runs again on the recorded answers.",
+          "type": "string"
+        },
+        {
+          "const": "rerun",
+          "description": "A live model gets the same prompts.",
+          "type": "string"
+        },
+        {
+          "const": "fork",
+          "description": "The conversation goes on differently from a recorded step.",
+          "type": "string"
+        }
+      ]
+    },
+    "Note": {
+      "description": "Something that happened, and when.",
+      "oneOf": [
+        {
+          "description": "The provider was busy or could not be reached, and the request went out again.",
+          "properties": {
+            "event": {
+              "const": "retry",
+              "type": "string"
+            },
+            "wait_ms": {
+              "description": "After this long.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "event",
+            "wait_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider said that the conversation is too long.",
+          "properties": {
+            "event": {
+              "const": "overflow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The conversation was shortened.",
+          "properties": {
+            "after": {
+              "description": "Messages after.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "before": {
+              "description": "Messages before.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "event": {
+              "const": "compaction",
+              "type": "string"
+            },
+            "moment": {
+              "description": "When.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "moment",
+            "before",
+            "after"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The conversation could not be shortened.",
+          "properties": {
+            "event": {
+              "const": "compaction_failed",
+              "type": "string"
+            },
+            "moment": {
+              "description": "When.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "moment"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "at_ms": {
+          "description": "Milliseconds since the step began; 0 for what happened before it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "Outcome": {
+      "description": "How a step ended.",
+      "oneOf": [
+        {
+          "const": "answered",
+          "description": "The model answered, and its tools ran.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The user cancelled it.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "No model may be used, or a budget is spent.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Something broke.",
+          "type": "string"
+        }
+      ]
+    },
+    "Params": {
+      "description": "Parameters of a request. Providers choose everything that is not here.",
+      "properties": {
+        "max_output_tokens": {
+          "description": "Upper limit on generated tokens.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_output_tokens"
+      ],
+      "type": "object"
+    },
+    "Replayed": {
+      "description": "Where a replay comes from.",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/Mode",
+          "description": "How it is replayed."
+        },
+        "model": {
+          "description": "The model that answered then.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The recorded session.",
+          "type": "string"
+        },
+        "step_id": {
+          "description": "The last recorded step that was used.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "session_id",
+        "step_id"
+      ],
+      "type": "object"
+    },
+    "Resolution": {
+      "description": "A routing decision.",
+      "properties": {
+        "applied_rule": {
+          "description": "The rule whose requirements applied, whoever chose the model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "considered": {
+          "description": "The scopes that came first and did not decide.",
+          "items": {
+            "$ref": "#/$defs/Considered"
+          },
+          "type": "array"
+        },
+        "downgraded_from": {
+          "description": "What was asked for, if something weaker was used.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The model, if there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why this model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refused": {
+          "description": "Why no model may be used.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "description": "What the model had to offer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skipped": {
+          "description": "The policy rules that did not apply.",
+          "items": {
+            "$ref": "#/$defs/Skipped"
+          },
+          "type": "array"
+        },
+        "stage": {
+          "description": "The stage.",
+          "type": "string"
+        },
+        "winning_rule": {
+          "description": "The policy rule that named it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "winning_scope": {
+          "description": "Who chose it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "stage",
+        "required",
+        "considered",
+        "skipped"
+      ],
+      "type": "object"
+    },
+    "Segment": {
+      "description": "A stretch of a session that was recorded at one level.",
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/Level",
+          "description": "The level."
+        },
+        "reason": {
+          "description": "Why it begins here. What came before may be missing on purpose.",
+          "type": "string"
+        },
+        "schema": {
+          "description": "The format: `rizy.trace/1`.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session.",
+          "type": "string"
+        },
+        "started_ms": {
+          "description": "When, in milliseconds since 1970.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema",
+        "session_id",
+        "level",
+        "reason",
+        "started_ms"
+      ],
+      "type": "object"
+    },
+    "Signature": {
+      "description": "Data that only the model that issued it can read (FR-5.3).",
+      "oneOf": [
+        {
+          "description": "The provider sent none.",
+          "properties": {
+            "state": {
+              "const": "not_sent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Exactly what the provider sent. Never send it to another model or compare it with one.",
+          "properties": {
+            "data": {
+              "description": "The data, byte for byte.",
+              "type": "string"
+            },
+            "encrypted": {
+              "description": "Whether it is the reasoning itself, encrypted.",
+              "type": "boolean"
+            },
+            "issuer": {
+              "description": "The model that issued it.",
+              "type": "string"
+            },
+            "state": {
+              "const": "opaque",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "issuer",
+            "data",
+            "encrypted"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Skipped": {
+      "description": "A policy rule that did not apply.",
+      "properties": {
+        "reason": {
+          "description": "Why it did not apply.",
+          "type": "string"
+        },
+        "rule": {
+          "description": "The rule.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "Started": {
+      "description": "The beginning of a step.",
+      "properties": {
+        "parent_step_id": {
+          "description": "The step it follows from.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "step_id": {
+          "description": "The step.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step_id"
+      ],
+      "type": "object"
+    },
+    "Step": {
+      "description": "One request to a model and everything that followed from it before the next (FR-5.2).",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/Agent",
+          "description": "Who asked."
+        },
+        "approvals": {
+          "description": "What the user was asked.",
+          "items": {
+            "$ref": "#/$defs/Approval"
+          },
+          "type": "array"
+        },
+        "artefacts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Artefacts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present at [`Level::FullArtifacts`]."
+        },
+        "branch": {
+          "description": "`main`, or the first entry of the session's branch.",
+          "type": "string"
+        },
+        "campaign": {
+          "description": "The campaign.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepContent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The conversation. Present from [`Level::Full`] on, and never below."
+        },
+        "data_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How sensitive the session's data is."
+        },
+        "events": {
+          "description": "Retries, compactions and other events.",
+          "items": {
+            "$ref": "#/$defs/Note"
+          },
+          "type": "array"
+        },
+        "params": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Params"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Sampling parameters. Absent if no request was sent."
+        },
+        "parent_step_id": {
+          "description": "The step before it, or the one that started this agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replayed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Replayed"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What this step repeats, if it is a replay."
+        },
+        "resolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Resolution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How the model was chosen, or why none was."
+        },
+        "result": {
+          "$ref": "#/$defs/Outcome",
+          "description": "How it ended."
+        },
+        "schema": {
+          "description": "The format: `rizy.trace/1`.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session.",
+          "type": "string"
+        },
+        "step_id": {
+          "description": "Identifies the step here, in the session and in provenance.",
+          "type": "string"
+        },
+        "stop_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StopReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why the model stopped."
+        },
+        "timing": {
+          "$ref": "#/$defs/Timing",
+          "description": "How long it took."
+        },
+        "tools": {
+          "description": "The tool calls, in the order the model made them.",
+          "items": {
+            "$ref": "#/$defs/ToolRun"
+          },
+          "type": "array"
+        },
+        "trace_level": {
+          "$ref": "#/$defs/Level",
+          "description": "The level in force. It says whether something absent did not happen or was not recorded."
+        },
+        "turn": {
+          "description": "Which turn of its run this is, from 1; 0 for a request outside of any turn.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tokens"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token counts as the provider reported them."
+        },
+        "usd": {
+          "description": "What the request cost, in US dollars.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "verdicts": {
+          "description": "Checks that ran during the step.",
+          "items": {
+            "$ref": "#/$defs/Judgement"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema",
+        "step_id",
+        "session_id",
+        "branch",
+        "turn",
+        "agent",
+        "result",
+        "timing",
+        "tools",
+        "verdicts",
+        "approvals",
+        "events",
+        "trace_level"
+      ],
+      "type": "object"
+    },
+    "StepContent": {
+      "description": "The content of a step. Large parts are hashes of what the trace's content store holds.",
+      "properties": {
+        "arrived": {
+          "description": "Messages from the user's side that arrived since the step before.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "errors": {
+          "description": "Error messages, which can quote the conversation.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "messages": {
+          "description": "The request's messages, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "offered_tools": {
+          "description": "The tools that were offered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response": {
+          "description": "The answer.",
+          "items": {
+            "$ref": "#/$defs/Block"
+          },
+          "type": "array"
+        },
+        "system": {
+          "description": "The system prompt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_results": {
+          "description": "The result of each tool call.",
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "arrived",
+        "messages",
+        "response",
+        "tool_results",
+        "errors"
+      ],
+      "type": "object"
+    },
+    "StopReason": {
+      "description": "Why the model stopped.",
+      "oneOf": [
+        {
+          "const": "end_turn",
+          "description": "It finished its answer.",
+          "type": "string"
+        },
+        {
+          "const": "tool_use",
+          "description": "It is waiting for tool results.",
+          "type": "string"
+        },
+        {
+          "const": "max_tokens",
+          "description": "It reached the output limit.",
+          "type": "string"
+        },
+        {
+          "const": "refusal",
+          "description": "It, or the provider, declined to answer.",
+          "type": "string"
+        },
+        {
+          "const": "aborted",
+          "description": "The stream ended early, or nobody was listening any more.",
+          "type": "string"
+        }
+      ]
+    },
+    "Timing": {
+      "description": "Times on the wall clock.",
+      "properties": {
+        "answered_ms": {
+          "description": "Until the answer was complete.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_token_ms": {
+          "description": "Until the answer began.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "started_ms": {
+          "description": "When it began, in milliseconds since 1970.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "total_ms": {
+          "description": "Until the step ended, tools included.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "started_ms",
+        "total_ms"
+      ],
+      "type": "object"
+    },
+    "Tokens": {
+      "description": "Token counts.",
+      "properties": {
+        "cache_read": {
+          "description": "Input read from the provider's cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write": {
+          "description": "Input written to the provider's cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "in": {
+          "description": "Input that was not cached.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "out": {
+          "description": "Output.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "in",
+        "out",
+        "cache_read",
+        "cache_write"
+      ],
+      "type": "object"
+    },
+    "ToolRun": {
+      "description": "One tool call, without its content.",
+      "properties": {
+        "exit": {
+          "$ref": "#/$defs/Exit",
+          "description": "How it ended."
+        },
+        "finishes": {
+          "description": "Whether it declared the job complete.",
+          "type": "boolean"
+        },
+        "ms": {
+          "description": "How long it ran.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The tool. Absent if the model asked for one that does not exist or never ran, since the\nname is then only something the model wrote.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox_tier": {
+          "description": "The sandbox it ran in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "exit",
+        "finishes"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One line of a trace file.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Segment",
+      "description": "The first line of every file.",
+      "properties": {
+        "line": {
+          "const": "segment",
+          "type": "string"
+        }
+      },
+      "required": [
+        "line"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/Started",
+      "description": "A step began. Without a [`Self::Step`] it never ended, because the process died.",
+      "properties": {
+        "line": {
+          "const": "started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "line"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/Step",
+      "description": "A step ended.",
+      "properties": {
+        "line": {
+          "const": "step",
+          "type": "string"
+        }
+      },
+      "required": [
+        "line"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/Graded",
+      "description": "A grader's verdict on a step.",
+      "properties": {
+        "line": {
+          "const": "graded",
+          "type": "string"
+        }
+      },
+      "required": [
+        "line"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Line"
+}

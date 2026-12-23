@@ -1,9 +1,10 @@
 use crate::ModelId;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Who wrote a message. Tool results are sent by the user side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     /// The human, or the harness on their behalf.
@@ -14,9 +15,10 @@ pub enum Role {
 
 /// Provider-issued data that proves where reasoning came from. It means something only to the
 /// model that issued it, so it is kept byte for byte and never sent to another (FR-5.3).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Opaque {
     /// The model that issued it.
+    #[schemars(with = "String")]
     pub issuer: ModelId,
     /// The signature or encrypted blob, verbatim.
     pub data: String,
@@ -25,7 +27,7 @@ pub struct Opaque {
 }
 
 /// One block of a message.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Content {
     /// Plain text.
@@ -69,13 +71,14 @@ pub enum Content {
 }
 
 /// One turn of the conversation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Message {
     /// Who wrote it.
     pub role: Role,
     /// Which model wrote it, for an assistant message. Without this, the message is treated as
     /// written by a different model from the one being asked.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub model: Option<ModelId>,
     /// Its blocks, in order.
     pub content: Vec<Content>,
@@ -100,7 +103,7 @@ impl From<&str> for Message {
 }
 
 /// A tool the model may call.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolSpec {
     /// Tool name.
     pub name: String,

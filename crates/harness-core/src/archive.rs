@@ -1,7 +1,7 @@
 use harness_ai::ModelId;
 use harness_ext::{Artefact, ToolOutput};
 use harness_store::{ContentStore, Manifest, Origin, Record, StoreError};
-use harness_types::Id;
+use harness_types::{ContentHash, Id};
 use std::fmt::Write;
 
 /// Where artefacts and their origins are kept (FR-4.6).
@@ -22,32 +22,34 @@ pub struct Asked<'a> {
 
 /// Records what a call made and tells the model the identifiers. The model and step come from the
 /// agent, not from the tool. If something cannot be recorded the call fails, since a result
-/// nobody can trace must not be used.
+/// nobody can trace must not be used. Also returns the identifiers.
 pub fn record(
     archive: Option<&Archive>,
     (tool, version): (&str, &str),
     asked: Asked<'_>,
     mut output: ToolOutput,
-) -> ToolOutput {
+) -> (ToolOutput, Vec<ContentHash>) {
+    let mut written = Vec::new();
     if output.is_error {
         output.artefacts.clear();
     }
     for artefact in &output.artefacts {
         let Some(archive) = archive else {
-            return ToolOutput::error(
-                "this made an artefact, but no archive is set up to record it",
-            );
+            let problem = "this made an artefact, but no archive is set up to record it";
+            return (ToolOutput::error(problem), written);
         };
         match add(archive, tool, version, asked, artefact) {
             Ok(id) => {
+                written.push(id);
                 let _ = write!(output.text, "\n[artefact {id}]");
             }
             Err(error) => {
-                return ToolOutput::error(format!("the result could not be recorded: {error}"));
+                let problem = format!("the result could not be recorded: {error}");
+                return (ToolOutput::error(problem), written);
             }
         }
     }
-    output
+    (output, written)
 }
 
 fn add(
@@ -56,7 +58,7 @@ fn add(
     version: &str,
     asked: Asked<'_>,
     artefact: &Artefact,
-) -> Result<harness_types::ContentHash, StoreError> {
+) -> Result<ContentHash, StoreError> {
     let record = Record {
         content: artefact.content,
         parents: artefact.parents.clone(),

@@ -8,6 +8,7 @@ use crate::{
 };
 use harness_ai::{Content, ToolSpec};
 use harness_ext::{Progress, Tool, ToolContext, ToolFault, ToolOutput};
+use harness_trace::{ContentHash, ToolEnd, Tracer};
 use jsonschema::Validator;
 use serde_json::Value;
 use std::{
@@ -126,7 +127,7 @@ impl Toolbox {
         asked: Asked<'_>,
         cancel: &CancellationToken,
         grace: Duration,
-        handle: &Handle,
+        (handle, tracer): (&Handle, &Tracer),
         out: &mut Emitter,
     ) -> Batch {
         // Also cancelled when the session cannot be stored any more: nothing may run then.
@@ -135,6 +136,7 @@ impl Toolbox {
             files: Files::default(),
             fault: None,
             handle,
+            tracer,
             stop: cancel,
         };
         let mut outputs: Vec<Option<ToolOutput>> = calls.iter().map(|_| None).collect();
@@ -144,7 +146,7 @@ impl Toolbox {
                 Ok(tool) => jobs.push(Job::new(index, call, tool)),
                 Err(problem) => {
                     let output = ToolOutput::error(problem);
-                    done.finish(&mut outputs, index, call, output, Files::default(), out)
+                    done.finish(&mut outputs, index, call, output, Used::default(), out)
                         .await;
                 }
             }
@@ -170,6 +172,7 @@ impl Toolbox {
                 if !done.store(|| Record::Started { call: job.index }) {
                     break;
                 }
+                tracer.tool_started(job.index, &call.name);
                 let (call_id, name) = (call.id.clone(), call.name.clone());
                 out.emit(EventKind::ToolStarted { call_id, name }).await;
                 running.start(job, call, cancel.child_token(), progress.clone());
@@ -202,10 +205,17 @@ impl Toolbox {
                         let job = jobs.iter().find(|job| job.index == index);
                         let version = job.map_or("", |job| job.tool.version());
                         let tool = (calls[index].name.as_str(), version);
-                        let output = record(self.archive.as_ref(), tool, asked, output);
+                        let mut read = Vec::new();
+                        if tracer.is_recording() {
+                            let made = output.artefacts.iter();
+                            read.extend(made.flat_map(|made| made.parents.iter().copied()));
+                        }
+                        let (output, written) =
+                            record(self.archive.as_ref(), tool, asked, output);
                         let files = job.filter(|_| !output.is_error).map(Job::files);
                         let files = files.unwrap_or_default();
-                        done.finish(&mut outputs, index, &calls[index], output, files, out).await;
+                        let used = Used { files, read, written };
+                        done.finish(&mut outputs, index, &calls[index], output, used, out).await;
                     }
                 }
             }
@@ -219,7 +229,7 @@ impl Toolbox {
                     "the run was cancelled before this tool started"
                 };
                 let output = ToolOutput::error(text);
-                done.finish(&mut outputs, index, call, output, Files::default(), out)
+                done.finish(&mut outputs, index, call, output, Used::default(), out)
                     .await;
             }
         }
@@ -347,11 +357,22 @@ fn result(call: &Call, output: &ToolOutput) -> Content {
     }
 }
 
+/// What a call used and made.
+#[derive(Default)]
+struct Used {
+    files: Files,
+    /// Provenance records.
+    read: Vec<ContentHash>,
+    /// Provenance records.
+    written: Vec<ContentHash>,
+}
+
 /// Collects what comes out of a batch, storing it on the way.
 struct Done<'a> {
     files: Files,
     fault: Option<String>,
     handle: &'a Handle,
+    tracer: &'a Tracer,
     stop: &'a CancellationToken,
 }
 
@@ -373,9 +394,18 @@ impl Done<'_> {
         index: usize,
         call: &Call,
         output: ToolOutput,
-        files: Files,
+        used: Used,
         out: &mut Emitter,
     ) {
+        let end = ToolEnd {
+            output: &output.text,
+            is_error: output.is_error,
+            finishes: output.finishes,
+            read: &used.read,
+            written: &used.written,
+        };
+        self.tracer.tool_finished(index, end);
+        let files = used.files;
         let result = result(call, &output);
         let kept = files.clone();
         self.store(|| Record::Result {

@@ -18,6 +18,8 @@ pub use assembler::{Assembler, Interrupted};
 pub use descriptor::{Capability, Catalogue, CatalogueError, ModelDescriptor, ModelId};
 pub use discovery::{LOCAL_SERVERS, discover};
 pub use endpoint::{ApiKey, Endpoint, HttpProvider, WireFormat};
+/// How sensitive data is, for the crates above.
+pub use harness_types::DataClass;
 pub use history::compile;
 pub use http::{Body, HttpRequest, HttpResponse, HttpTransport, Transport, TransportError};
 pub use message::{Content, Message, Opaque, Request, Role, ToolSpec};

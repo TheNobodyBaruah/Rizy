@@ -1,14 +1,17 @@
 //! One request to a model: choosing it, setting its cost aside, sending and repeating.
 
 use crate::{
-    CancellationToken, Config, EventKind, Ledger, Limits, Outcome, Reservation, event::Emitter,
+    CancellationToken, Config, EventKind, Ledger, Limits, Outcome, Reservation,
+    event::Emitter,
     ledger::cost,
+    recording::{resolution, unrecorded},
 };
 use harness_ai::{
     Capability, Completion, Content, Message, ModelId, Provider, ProviderError, Request,
     StopReason, ToolSpec, Usage,
 };
 use harness_route::{Ask, Need, Refusal, Router};
+use harness_trace::{Happened, Tracer};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::mpsc,
@@ -40,6 +43,7 @@ pub struct Job<'a> {
     /// Whether the caller can shorten the conversation. If only its length is in the way, the
     /// outcome is then [`Outcome::ContextOverflow`] rather than a refusal.
     pub can_shorten: bool,
+    pub tracer: &'a Tracer,
 }
 
 /// What came back.
@@ -93,6 +97,7 @@ impl Client {
             ..job.ask
         };
         let decision = self.router.resolve(&ask);
+        job.tracer.resolved(|| resolution(&decision));
         out.emit(EventKind::ModelResolved(Box::new(decision.clone())))
             .await;
         let chosen = match decision.outcome {
@@ -114,10 +119,6 @@ impl Client {
             let reason = format!("no provider is set up for {chosen}");
             return Err(Outcome::Failed { reason });
         };
-        let mut reservation = self
-            .ledger
-            .reserve(&chosen, &decision.stage, cost(model, &worst))
-            .map_err(|limit| Outcome::BudgetSpent { limit })?;
         let request = Request {
             model: chosen.clone(),
             system: job.system.map(Into::into),
@@ -125,8 +126,21 @@ impl Client {
             tools: job.tools.to_vec(),
             max_output_tokens: job.max_output_tokens,
         };
+        let recorded = job.tracer.requested(&request);
+        recorded.map_err(|error| unrecorded(&error))?;
+        let mut reservation = self
+            .ledger
+            .reserve(&chosen, &decision.stage, cost(model, &worst))
+            .map_err(|limit| Outcome::BudgetSpent { limit })?;
         let sent = self
-            .send(&**provider, &request, &mut reservation, cancel, out)
+            .send(
+                &**provider,
+                &request,
+                &mut reservation,
+                cancel,
+                job.tracer,
+                out,
+            )
             .await?;
         let Some(completion) = sent else {
             reservation.settle_in_full();
@@ -146,7 +160,9 @@ impl Client {
             let sum = |u: Usage| u.input + u.output + u.cache_read + u.cache_write;
             tokens = completion.usage.map(sum).filter(|sum| *sum > 0);
         }
-        reservation.settle(cost(model, &usage));
+        let usd = cost(model, &usage);
+        reservation.settle(usd);
+        job.tracer.answered(&completion, usd);
         Ok(Answer {
             model: chosen,
             completion,
@@ -162,6 +178,7 @@ impl Client {
         request: &Request,
         reservation: &mut Reservation,
         cancel: &CancellationToken,
+        tracer: &Tracer,
         out: &mut Emitter,
     ) -> Result<Option<Completion>, Outcome> {
         let mut attempt = 0;
@@ -172,7 +189,8 @@ impl Client {
             let model = request.model.clone();
             out.emit(EventKind::Requested { model }).await;
             reservation.under_way(true);
-            let answered = stream(provider, request, cancel, self.limits.grace, out).await;
+            let grace = self.limits.grace;
+            let answered = stream(provider, request, cancel, grace, tracer, out).await;
             let error = match answered {
                 None => return Ok(None),
                 Some(Ok(completion)) => return Ok(Some(completion)),
@@ -181,6 +199,7 @@ impl Client {
             // Without a reply it is unknown what the provider will charge.
             reservation.under_way(matches!(error, ProviderError::NoReply(_)));
             if matches!(error, ProviderError::ContextOverflow(_)) {
+                tracer.happened(|| Happened::Overflow);
                 return Err(Outcome::ContextOverflow);
             }
             let backoff = Duration::from_secs(1 << attempt.min(6));
@@ -194,6 +213,9 @@ impl Client {
                 return Err(Outcome::Failed { reason });
             }
             attempt += 1;
+            tracer.error(&reason);
+            let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+            tracer.happened(|| Happened::Retry { wait_ms });
             out.emit(EventKind::Retrying { wait, reason }).await;
             tokio::select! {
                 () = sleep(wait) => {}
@@ -226,6 +248,7 @@ async fn stream(
     request: &Request,
     cancel: &CancellationToken,
     grace: Duration,
+    tracer: &Tracer,
     out: &mut Emitter,
 ) -> Option<Result<Completion, ProviderError>> {
     let (sender, mut events) = mpsc::channel(64);
@@ -238,7 +261,10 @@ async fn stream(
                 events.close();
                 deadline = Some(Instant::now() + grace);
             }
-            Some(event) = events.recv() => out.emit(EventKind::Model(event)).await,
+            Some(event) = events.recv() => {
+                tracer.first_token();
+                out.emit(EventKind::Model(event)).await;
+            }
             answer = &mut answer => break Some(answer),
             () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 break None;
@@ -246,6 +272,7 @@ async fn stream(
         }
     };
     while let Ok(event) = events.try_recv() {
+        tracer.first_token();
         out.emit(EventKind::Model(event)).await;
     }
     answer

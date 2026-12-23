@@ -1,0 +1,201 @@
+{
+  "$defs": {
+    "Content": {
+      "description": "One block of a message.",
+      "oneOf": [
+        {
+          "description": "Plain text.",
+          "properties": {
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An image, for models with [`crate::Capability::Vision`].",
+          "properties": {
+            "data": {
+              "description": "The bytes, base64-encoded.",
+              "type": "string"
+            },
+            "media_type": {
+              "description": "MIME type, such as `image/png`.",
+              "type": "string"
+            },
+            "type": {
+              "const": "image",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "media_type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model's reasoning.",
+          "properties": {
+            "opaque": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Opaque"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The signature. `None` means the provider sent none, which differs from an empty one."
+            },
+            "text": {
+              "description": "Readable reasoning; empty if the provider sent only an opaque blob.",
+              "type": "string"
+            },
+            "type": {
+              "const": "reasoning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model asks for a tool to be run.",
+          "properties": {
+            "arguments": {
+              "description": "An object, or the raw text as a JSON string if the model sent invalid JSON, so\nvalidation can report it back to the model."
+            },
+            "id": {
+              "description": "Identifier the result must repeat.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Tool name.",
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "arguments"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The outcome of a tool call.",
+          "properties": {
+            "call_id": {
+              "description": "Identifier of the call this answers.",
+              "type": "string"
+            },
+            "is_error": {
+              "description": "Whether the tool failed.",
+              "type": "boolean"
+            },
+            "output": {
+              "description": "What the tool returned.",
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "output",
+            "is_error"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Opaque": {
+      "description": "Provider-issued data that proves where reasoning came from. It means something only to the\nmodel that issued it, so it is kept byte for byte and never sent to another (FR-5.3).",
+      "properties": {
+        "data": {
+          "description": "The signature or encrypted blob, verbatim.",
+          "type": "string"
+        },
+        "encrypted": {
+          "description": "Whether `data` is the reasoning itself, encrypted, rather than a signature over it.",
+          "type": "boolean"
+        },
+        "issuer": {
+          "description": "The model that issued it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "issuer",
+        "data",
+        "encrypted"
+      ],
+      "type": "object"
+    },
+    "Role": {
+      "description": "Who wrote a message. Tool results are sent by the user side.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "The human, or the harness on their behalf.",
+          "type": "string"
+        },
+        {
+          "const": "assistant",
+          "description": "The model.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One turn of the conversation.",
+  "properties": {
+    "content": {
+      "description": "Its blocks, in order.",
+      "items": {
+        "$ref": "#/$defs/Content"
+      },
+      "type": "array"
+    },
+    "model": {
+      "default": null,
+      "description": "Which model wrote it, for an assistant message. Without this, the message is treated as\nwritten by a different model from the one being asked.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "role": {
+      "$ref": "#/$defs/Role",
+      "description": "Who wrote it."
+    }
+  },
+  "required": [
+    "role",
+    "content"
+  ],
+  "title": "Message",
+  "type": "object"
+}

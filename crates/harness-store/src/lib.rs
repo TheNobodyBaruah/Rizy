@@ -16,12 +16,15 @@ mod error;
 mod manifest;
 mod session;
 mod table;
+mod trace_index;
 
 pub use candidate::{Candidate, CandidateLease, Novelty, Reference, StructureKey, check_novelty};
 pub use content::ContentStore;
 pub use database::{AuditEntry, Database, Job, JobLease};
 pub use error::StoreError;
-pub use harness_types::ContentHash;
+/// Shared types, for the crates above.
+pub use harness_types::{ContentHash, DataClass, Id, secrets};
 pub use manifest::{Manifest, Origin, Record};
 pub use session::{Entry, Session};
 pub use table::{TableWriter, query};
+pub use trace_index::{StepFilter, StepRow, VerdictRow};

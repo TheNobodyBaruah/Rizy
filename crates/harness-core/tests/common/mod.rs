@@ -43,7 +43,7 @@ pub enum Part {
 }
 
 pub struct Scripted {
-    models: Vec<ModelDescriptor>,
+    pub models: Vec<ModelDescriptor>,
     steps: Mutex<VecDeque<Step>>,
     pub requests: Mutex<Vec<Request>>,
     /// Reported for each answer.
