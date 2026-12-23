@@ -1,0 +1,29 @@
+# The providers whose traffic is recorded for the offline tests. Keys stay in the environment
+# variables named here, never in this file. Prices are in US dollars.
+
+[[provider]]
+name = "nvidia"
+format = "openai_compatible"
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+
+[[provider]]
+name = "anthropic"
+format = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+
+# NVIDIA's trial service, which publishes no price.
+[[model]]
+id = "nvidia/thinkingmachines/inkling-2-mini"
+capabilities = ["tools", "vision", "structured_output", "reasoning"]
+context_window = 1048576
+usd_per_mtok_in = 0
+usd_per_mtok_out = 0
+
+[[model]]
+id = "anthropic/claude-sonnet-5-6"
+capabilities = ["tools", "vision", "structured_output", "reasoning", "reasoning_opaque", "prompt_caching"]
+context_window = 1000000
+usd_per_mtok_in = 2
+usd_per_mtok_out = 10
