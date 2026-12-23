@@ -18,4 +18,4 @@
 
 **What is recorded.** `cargo run -p harness-ai --example record` saves real answers. The cut-off scenario is derived by truncating a real recording and the rate limit is a bare 429. `tests/adapters.rs` uses hand-written traffic based on each provider's documentation, so it shows that we read the documentation consistently, not that the provider behaves that way. The `UNRECORDED` list in `tests/recorded.rs` names the recordings that do not exist yet, and the test fails if that list is wrong in either direction.
 
-**Local discovery.** `discover` finds servers and describes their models, but nothing calls it yet. Registering them in a running session (FR-2.4) comes with the kernel. Until then, a local server is a configuration entry.
+**Local discovery.** `discover` finds servers and describes their models, but nothing calls it yet. Registering them in a running session (FR-2.4) comes with the interfaces (phase 7). Until then, a local server is a configuration entry.

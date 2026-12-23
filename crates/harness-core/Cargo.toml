@@ -19,6 +19,16 @@ harness-trace = { path = "../harness-trace" }
 harness-ext = { path = "../harness-ext" }
 harness-sandbox = { path = "../harness-sandbox" }
 harness-compute = { path = "../harness-compute" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.23"
+tokio-util = "0.7.20"
+tokio = { version = "1.55.0", features = ["sync", "macros", "time", "rt"] }
+jsonschema = { version = "0.67.0", default-features = false }
 
 [build-dependencies]
 harness-layering = { path = "../harness-layering" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["test-util", "process", "rt-multi-thread", "macros"] }

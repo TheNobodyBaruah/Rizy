@@ -350,7 +350,7 @@ async fn http_errors_become_typed_errors() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, ProviderError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(7))
+            matches!(error, ProviderError::RateLimited { retry_after: Some(d), .. } if d == Duration::from_secs(7))
         );
     }
 }
@@ -695,4 +695,15 @@ async fn a_message_with_nothing_to_send_is_left_out() {
     });
     let (_, _, body) = sent(&model, &request).await;
     assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_busy_provider_is_quoted() {
+    let body = r#"{"error":{"message":"screening is temporarily unavailable"}}"#;
+    for vendor in VENDORS {
+        let error = ask(vendor, 503, body).await.unwrap_err().to_string();
+        for part in ["503", "screening is temporarily unavailable"] {
+            assert!(error.contains(part), "missing {part:?}: {error}");
+        }
+    }
 }

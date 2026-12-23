@@ -41,8 +41,13 @@ pub trait Body: Send {
 
 /// The connection could not be made or broke.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct TransportError(pub String);
+#[error("{message}")]
+pub struct TransportError {
+    /// What happened.
+    pub message: String,
+    /// Whether the request may have reached the provider.
+    pub sent: bool,
+}
 
 /// Sends requests.
 pub trait Transport: Send + Sync {
@@ -113,11 +118,15 @@ impl Body for reqwest::Response {
 /// The error with its causes, since the outermost one rarely says what happened.
 #[allow(clippy::needless_pass_by_value, reason = "used with map_err")]
 fn describe(error: reqwest::Error) -> TransportError {
+    let sent = !error.is_connect() && !error.is_builder();
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(inner) = cause {
         text = format!("{text}: {inner}");
         cause = inner.source();
     }
-    TransportError(text)
+    TransportError {
+        message: text,
+        sent,
+    }
 }

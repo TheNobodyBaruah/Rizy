@@ -68,8 +68,10 @@ async fn list(
     };
     let mut response = transport.send(request).await?;
     let body = read_all(&mut *response.body).await;
-    let listing: Listing =
-        serde_json::from_str(&body).map_err(|error| TransportError(error.to_string()))?;
+    let listing: Listing = serde_json::from_str(&body).map_err(|error| TransportError {
+        message: error.to_string(),
+        sent: true,
+    })?;
     let describe = |model: Listed| {
         Some(ModelDescriptor {
             id: format!("{name}/{}", model.id).parse().ok()?,

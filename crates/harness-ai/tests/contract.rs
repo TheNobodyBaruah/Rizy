@@ -74,7 +74,11 @@ impl Provider for Scripted {
     ) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
             if self.scenario == Scenario::RateLimited {
-                let limited = Err(ProviderError::RateLimited { retry_after: None });
+                let limited = Err(ProviderError::RateLimited {
+                    status: 429,
+                    message: String::new(),
+                    retry_after: None,
+                });
                 return (self.outcome)(self.scenario, limited);
             }
             // The assembler writes to an inner channel, so events can be spoiled on the way out.

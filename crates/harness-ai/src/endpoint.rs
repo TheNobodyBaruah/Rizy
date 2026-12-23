@@ -109,11 +109,15 @@ impl HttpProvider {
         let model = model.ok_or_else(|| ProviderError::UnknownModel(request.model.clone()))?;
         let mut out = Assembler::new(model.id.clone(), events);
         let mut response = tokio::select! {
-            response = self.transport.send(self.request(model, request)) => {
-                response.map_err(|error| ProviderError::Unreachable(error.0))?
-            }
-            () = out.closed() => return Ok(out.abort(Interrupted::ConsumerGone, None)),
-        };
+                   response = self.transport.send(self.request(model, request)) => {
+                       response.map_err(|error| if error.sent {
+        ProviderError::NoReply(error.message)
+        } else {
+        ProviderError::Unreachable(error.message)
+        })?
+                   }
+                   () = out.closed() => return Ok(out.abort(Interrupted::ConsumerGone, None)),
+               };
         if response.status != 200 {
             return Err(refusal(&mut response).await);
         }
@@ -241,13 +245,15 @@ async fn refusal(response: &mut HttpResponse) -> ProviderError {
     let too_long = ["context length", "context window", "prompt is too long"];
     match response.status {
         401 | 403 => ProviderError::Unauthorized(message),
-        429 | 503 | 529 => {
+        status @ (429 | 503 | 529) => {
             let header = response
                 .headers
                 .iter()
                 .find(|(name, _)| name == "retry-after");
             let seconds = header.and_then(|(_, value)| value.parse().ok());
             ProviderError::RateLimited {
+                status,
+                message,
                 retry_after: seconds.map(Duration::from_secs),
             }
         }

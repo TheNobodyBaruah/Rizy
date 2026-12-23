@@ -71,6 +71,8 @@ pub struct Policy {
     pub(crate) defaults: Defaults,
     pub(crate) rules: Vec<Rule>,
     pub(crate) roles: BTreeMap<String, Role>,
+    /// Models with a budget of their own, and where that is.
+    pub(crate) model_budgets: Vec<(String, usize)>,
     /// Where each line starts.
     lines: Vec<usize>,
 }
@@ -113,6 +115,8 @@ pub struct Rule {
     pub local_only: bool,
     #[serde(default)]
     pub different_family: bool,
+    #[serde(default)]
+    pub budget_fallthrough: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -209,6 +213,14 @@ impl Policy {
             ..policy
         };
         policy.check(text)?;
+        let section = text.find("[budget").unwrap_or_default();
+        let line = |model: &String| {
+            let at = text[section..]
+                .find(model.as_str())
+                .map_or(section, |at| section + at);
+            (model.clone(), policy.line(&(at..at)))
+        };
+        policy.model_budgets = policy.budget.per_model.keys().map(line).collect();
         Ok(policy)
     }
 
