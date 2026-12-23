@@ -1,24 +1,20 @@
 use crate::{
-    AgentEvent, CancellationToken, Compactor, EventKind, Handle, Hooks, Identity, Ledger, Moment,
-    NoHooks, Outcome, QueueMode, Spend, TurnDecision, TurnReport,
+    AgentEvent, Archive, CancellationToken, Compactor, ContextView, EventKind, Files, Handle,
+    Hooks, Identity, Ledger, Moment, NoHooks, Outcome, QueueMode, SessionLog, Spend, TurnDecision,
+    TurnReport,
+    archive::Asked,
     batch::{Call, Toolbox},
     event::Emitter,
-    ledger::cost,
+    request::{Answer, Client, Job, estimate_all, tokens},
+    session::{Record, Replay, Setup, without_reasoning},
 };
-use harness_ai::{
-    Capability, Completion, Content, Message, ModelId, Provider, ProviderError, Request, Role,
-    StopReason, Usage,
-};
+use harness_ai::{Completion, Content, Message, Provider, Role, StopReason};
 use harness_ext::Tool;
-use harness_route::{Ask, DataClass, Need, Pin, Refusal, Router};
+use harness_route::{Ask, DataClass, Pin, Router};
+use harness_store::StoreError;
+use harness_types::Id;
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    sync::mpsc,
-    time::{Instant, sleep, sleep_until},
-};
-
-/// The longest wait a provider can ask for before the run gives up instead.
-const LONGEST_WAIT: Duration = Duration::from_secs(300);
+use tokio::sync::mpsc;
 
 /// What an agent is made of. The system prompt and tools stay the same for its whole life, since
 /// changing them would invalidate prompt caches and signed reasoning.
@@ -37,7 +33,7 @@ pub struct Config {
     pub stage: Option<String>,
     /// The agent's role in a team.
     pub role: Option<String>,
-    /// How sensitive the session's data is.
+    /// How sensitive the session's data is. A stored session keeps its class if that is higher.
     pub data_class: Option<DataClass>,
     /// How queued messages are delivered.
     pub queue_mode: QueueMode,
@@ -49,6 +45,8 @@ pub struct Config {
     pub hooks: Arc<dyn Hooks>,
     /// Shortens long conversations.
     pub compactor: Option<Arc<dyn Compactor>>,
+    /// Records what tools make. Without it, calls that make something fail.
+    pub archive: Option<Archive>,
 }
 
 impl Config {
@@ -69,6 +67,7 @@ impl Config {
             limits: Limits::default(),
             hooks: Arc::new(NoHooks),
             compactor: None,
+            archive: None,
         }
     }
 }
@@ -129,6 +128,9 @@ pub enum SetupError {
         /// What is wrong.
         reason: String,
     },
+    /// The session file could not be written.
+    #[error("the session could not be saved: {0}")]
+    Session(String),
 }
 
 /// One conversation and what is needed to continue it.
@@ -140,6 +142,13 @@ pub struct Agent {
     history: Vec<Message>,
     /// What is sent to models: the history, or a compacted form of it.
     context: Vec<Message>,
+    /// A provider's count of tokens, and how many messages of the context it covers.
+    measured: Option<(u64, usize)>,
+    /// What the tools have read and changed.
+    files: Files,
+    client: Client,
+    /// Tools are running, or were when the last run was dropped.
+    in_batch: bool,
 }
 
 /// How a turn that worked ended.
@@ -160,13 +169,47 @@ impl Agent {
     /// Returns [`SetupError`] if the tools are unusable.
     pub fn new(mut config: Config, events: mpsc::Sender<AgentEvent>) -> Result<Self, SetupError> {
         Ok(Self {
-            tools: Toolbox::new(std::mem::take(&mut config.tools))?,
+            tools: Toolbox::new(std::mem::take(&mut config.tools), config.archive.take())?,
+            client: Client::new(&config),
             config,
             events,
             handle: Handle::default(),
             history: Vec::new(),
             context: Vec::new(),
+            measured: None,
+            files: Files::default(),
+            in_batch: false,
         })
+    }
+
+    /// Sets up an agent that continues the conversation in `log` and stores everything in it
+    /// before acting on it. The session's model comes from the file as well. Messages that are
+    /// queued but not delivered are not stored.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] if the tools are unusable or the file cannot be written.
+    pub fn with_session(
+        config: Config,
+        mut log: SessionLog,
+        events: mpsc::Sender<AgentEvent>,
+    ) -> Result<Self, SetupError> {
+        let mut agent = Self::new(config, events)?;
+        let failed = |error: StoreError| SetupError::Session(error.to_string());
+        let (stored, class) = (log.replay(), agent.config.data_class);
+        if class > stored.class {
+            log.reclassify(class, "raised by the configuration")
+                .map_err(failed)?;
+        }
+        let (system, tools) = (agent.config.system.clone(), agent.tools.specs.clone());
+        let setup = Setup { system, tools };
+        if stored.setup.as_ref() != Some(&setup) {
+            log.append(Record::Setup(setup)).map_err(failed)?;
+        }
+        let replay = log.replay();
+        agent.config.data_class = replay.class;
+        agent.handle = Handle::for_session(log, replay.pin.clone());
+        agent.adopt(replay);
+        Ok(agent)
     }
 
     /// Queues messages and sets the session's model, also during a run.
@@ -206,11 +249,8 @@ impl Agent {
         out: &mut Emitter,
     ) -> Outcome {
         let RunOptions { mut pin, cancel } = options;
-        if let Some(prompt) = prompt {
-            if !self.context.is_empty() {
-                self.compact(Moment::BeforePrompt, &cancel, out).await;
-            }
-            self.commit(vec![prompt], out).await;
+        if let Err(outcome) = self.begin(prompt, &cancel, out).await {
+            return outcome;
         }
         let mut pending = self
             .history
@@ -231,11 +271,15 @@ impl Agent {
             }
             let steering = self.handle.take_steering(self.config.queue_mode);
             pending |= !steering.is_empty();
-            self.commit(steering, out).await;
+            if let Err(outcome) = self.commit(steering, out).await {
+                return outcome;
+            }
             if !pending {
                 let follow_ups = self.handle.take_follow_ups(self.config.queue_mode);
                 if !follow_ups.is_empty() {
-                    self.commit(follow_ups, out).await;
+                    if let Err(outcome) = self.commit(follow_ups, out).await {
+                        return outcome;
+                    }
                 } else if self.handle.try_idle() {
                     return Outcome::Done;
                 } else {
@@ -251,6 +295,30 @@ impl Agent {
         }
     }
 
+    async fn begin(
+        &mut self,
+        prompt: Option<Message>,
+        cancel: &CancellationToken,
+        out: &mut Emitter,
+    ) -> Result<(), Outcome> {
+        if std::mem::take(&mut self.in_batch) {
+            // The last run was dropped while tools ran, and the file knows more about that.
+            let repaired = self
+                .handle
+                .with_log(|log| log.repair(true).map(|()| log.replay()));
+            if let Some(replay) = repaired {
+                self.adopt(replay.map_err(|error| unsaved(&error))?);
+            }
+        }
+        if let Some(prompt) = prompt {
+            if !self.context.is_empty() {
+                self.compact(Moment::BeforePrompt, cancel, out).await?;
+            }
+            self.commit(vec![prompt], out).await?;
+        }
+        Ok(())
+    }
+
     /// Consults the compactor and the host. Returns whether the model has something to answer.
     async fn end_turn(
         &mut self,
@@ -263,7 +331,7 @@ impl Agent {
             return Err(Outcome::Cancelled);
         }
         if result.is_ok() {
-            self.compact(Moment::AfterTurn, cancel, out).await;
+            self.compact(Moment::AfterTurn, cancel, out).await?;
         }
         let report = TurnReport {
             turn,
@@ -278,7 +346,7 @@ impl Agent {
         match decision {
             TurnDecision::Stop => return Err(Outcome::Stopped),
             TurnDecision::Continue(text) => {
-                self.commit(vec![text.as_str().into()], out).await;
+                self.commit(vec![text.as_str().into()], out).await?;
                 return Ok(true);
             }
             TurnDecision::Neutral => {}
@@ -299,16 +367,22 @@ impl Agent {
         cancel: &CancellationToken,
         out: &mut Emitter,
     ) -> Result<Turn, Outcome> {
-        out.emit(EventKind::TurnStarted { turn }).await;
-        let (model, completion) = match self.ask(pin.clone(), cancel, out).await {
+        let step = Id::generate();
+        out.emit(EventKind::TurnStarted { turn, step }).await;
+        let answer = match self.ask(pin.clone(), cancel, out).await {
             Err(Outcome::ContextOverflow) => {
-                if !self.compact(Moment::Overflow, cancel, out).await {
+                if !self.compact(Moment::Overflow, cancel, out).await? {
                     return Err(Outcome::ContextOverflow);
                 }
                 self.ask(pin, cancel, out).await?
             }
             asked => asked?,
         };
+        let Answer {
+            model,
+            completion,
+            tokens,
+        } = answer;
         let Completion {
             content,
             stop_reason,
@@ -316,16 +390,26 @@ impl Agent {
             ..
         } = completion;
         let calls: Vec<_> = content.iter().filter_map(call).collect();
-        let answer = Message {
+        let message = Message {
             role: Role::Assistant,
             model: Some(model),
             content,
         };
-        if !calls.is_empty() {
-            return self.use_tools(answer, calls, cancel, out).await;
-        }
-        if !answer.content.is_empty() {
-            self.commit(vec![answer], out).await;
+        if !message.content.is_empty() {
+            // Stored before any tool runs, so a crash cannot hide what was asked of them.
+            self.store(|| Record::Message {
+                message: message.clone(),
+                tokens,
+                step: Some(step),
+                imported: false,
+            })?;
+            if !calls.is_empty() {
+                return self
+                    .use_tools(message, tokens, step, calls, cancel, out)
+                    .await;
+            }
+            self.answer(message.clone(), tokens);
+            out.emit(EventKind::Message(message)).await;
         }
         match stop_reason {
             StopReason::EndTurn | StopReason::ToolUse => Ok(Turn::Complete),
@@ -342,19 +426,33 @@ impl Agent {
     async fn use_tools(
         &mut self,
         answer: Message,
+        tokens: Option<u64>,
+        step: Id,
         calls: Vec<Call>,
         cancel: &CancellationToken,
         out: &mut Emitter,
     ) -> Result<Turn, Outcome> {
-        // Announced first, so a recorder knows of the calls even if the process dies.
+        self.in_batch = true;
         out.emit(EventKind::Message(answer.clone())).await;
+        let grace = self.config.limits.grace;
+        let Some(model) = &answer.model else {
+            return Err(Outcome::Failed {
+                reason: "the answer names no model".into(),
+            });
+        };
+        let asked = Asked { model, step };
         let batch = self
             .tools
-            .run(calls, cancel, self.config.limits.grace, out)
+            .run(calls, asked, cancel, grace, &self.handle, out)
             .await;
+        self.in_batch = false;
         // The answer joins the history together with its results, so calls are never unanswered.
-        self.append(answer);
-        self.commit(vec![Message::user(batch.results)], out).await;
+        // The results are in the file already, one by one.
+        self.answer(answer, tokens);
+        self.files.add(batch.files);
+        let results = Message::user(batch.results);
+        self.append(results.clone());
+        out.emit(EventKind::Message(results)).await;
         match batch.fault {
             Some(reason) => Err(Outcome::Failed { reason }),
             None if batch.finished => Ok(Turn::Complete),
@@ -362,169 +460,50 @@ impl Agent {
         }
     }
 
-    /// Chooses a model, sets its cost aside and sends the conversation.
+    fn answer(&mut self, message: Message, tokens: Option<u64>) {
+        self.append(message);
+        if let Some(tokens) = tokens {
+            self.measured = Some((tokens, self.context.len()));
+        }
+    }
+
+    /// Sends the conversation to a model of the router's choice.
     async fn ask(
         &self,
         pin: Option<Pin>,
         cancel: &CancellationToken,
         out: &mut Emitter,
-    ) -> Result<(ModelId, Completion), Outcome> {
-        let input = self.estimate_input();
-        let worst = Usage {
-            input,
-            output: self.config.limits.max_output_tokens.into(),
-            ..Usage::default()
-        };
-        let length = Need::Context(u32::try_from(worst.input + worst.output).unwrap_or(u32::MAX));
-        let models = || {
-            self.config
-                .providers
-                .iter()
-                .flat_map(|p| p.models().iter().map(move |m| (p, m)))
-        };
-        let spent = models()
-            .filter(|(_, model)| self.config.ledger.is_spent(&model.id, cost(model, &worst)))
-            .map(|(_, model)| model.id.clone())
-            .collect();
-        let mut ask = Ask {
-            stage: self.config.stage.clone(),
-            data_class: self.config.data_class,
-            require: self.needs(length),
-            per_call: pin,
-            session: self.handle.session_pin(),
-            role: self.config.role.clone(),
-            producer: None,
-            spent,
-        };
-        let decision = self.config.router.resolve(&ask);
-        out.emit(EventKind::ModelResolved(Box::new(decision.clone())))
-            .await;
-        let chosen = match decision.outcome {
-            Ok(choice) => choice.model,
-            Err(refusal) => {
-                // If only the length is in the way, a shorter conversation may still fit.
-                ask.require.retain(|need| *need != length);
-                let too_long = self.config.compactor.is_some()
-                    && matches!(refusal, Refusal::Unmet { .. })
-                    && self.config.router.resolve(&ask).outcome.is_ok();
-                return Err(if too_long {
-                    Outcome::ContextOverflow
-                } else {
-                    Outcome::Refused(refusal)
-                });
-            }
-        };
-        let Some((provider, model)) = models().find(|(_, model)| model.id == chosen) else {
-            return Err(Outcome::Failed {
-                reason: format!("no provider is set up for {chosen}"),
-            });
-        };
-        let reservation = self
-            .config
-            .ledger
-            .reserve(&chosen, &decision.stage, cost(model, &worst))
-            .map_err(|limit| Outcome::BudgetSpent { limit })?;
-        let request = Request {
-            model: chosen.clone(),
-            system: self.config.system.clone(),
-            messages: self.context.clone(),
-            tools: self.tools.specs.clone(),
+    ) -> Result<Answer, Outcome> {
+        let job = Job {
+            ask: Ask {
+                stage: self.config.stage.clone(),
+                data_class: self.config.data_class,
+                per_call: pin,
+                session: self.handle.session_pin(),
+                role: self.config.role.clone(),
+                ..Ask::default()
+            },
+            system: self.config.system.as_deref(),
+            messages: &self.context,
+            tools: &self.tools.specs,
+            tokens: self.size(),
             max_output_tokens: self.config.limits.max_output_tokens,
+            can_shorten: self.config.compactor.is_some(),
         };
-        let Some(completion) = self.send(&**provider, &request, cancel, out).await? else {
-            reservation.settle_in_full();
-            return Err(Outcome::Cancelled);
-        };
-        let written = estimate(&completion.content);
-        let mut usage = completion.usage.unwrap_or(Usage {
-            input,
-            output: written,
-            ..Usage::default()
+        self.client.ask(job, cancel, out).await
+    }
+
+    /// Tokens in the next request: what the provider counted, and an estimate for what came
+    /// after that.
+    fn size(&self) -> u64 {
+        if let Some((counted, messages)) = self.measured {
+            return counted + estimate_all(&self.context[messages..]);
+        }
+        let system = self.config.system.as_ref().map_or(0, String::len);
+        let tools = self.tools.specs.iter().map(|tool| {
+            tool.name.len() + tool.description.len() + tool.input_schema.to_string().len()
         });
-        if completion.stop_reason == StopReason::Aborted {
-            // It was still paid for, and the provider's count may stop short of the end.
-            usage.output = usage.output.max(written);
-        }
-        reservation.settle(cost(model, &usage));
-        Ok((chosen, completion))
-    }
-
-    /// Sends a request, repeating it while the provider is busy. `None` means that the run was
-    /// cancelled and the provider did not stop in time.
-    async fn send(
-        &self,
-        provider: &dyn Provider,
-        request: &Request,
-        cancel: &CancellationToken,
-        out: &mut Emitter,
-    ) -> Result<Option<Completion>, Outcome> {
-        let mut attempt = 0;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(Outcome::Cancelled);
-            }
-            out.emit(EventKind::Requested {
-                model: request.model.clone(),
-            })
-            .await;
-            let answered = stream(provider, request, cancel, self.config.limits.grace, out).await;
-            let error = match answered {
-                None => return Ok(None),
-                Some(Ok(completion)) => return Ok(Some(completion)),
-                Some(Err(ProviderError::ContextOverflow(_))) => {
-                    return Err(Outcome::ContextOverflow);
-                }
-                Some(Err(error)) => error,
-            };
-            let backoff = Duration::from_secs(1 << attempt.min(6));
-            let wait = match &error {
-                ProviderError::RateLimited { retry_after, .. } => retry_after.unwrap_or(backoff),
-                ProviderError::Unreachable(_) => backoff,
-                _ => Duration::MAX,
-            };
-            let reason = error.to_string();
-            if attempt == self.config.limits.retries || wait > LONGEST_WAIT {
-                return Err(Outcome::Failed { reason });
-            }
-            attempt += 1;
-            out.emit(EventKind::Retrying { wait, reason }).await;
-            tokio::select! {
-                () = sleep(wait) => {}
-                () = cancel.cancelled() => return Err(Outcome::Cancelled),
-            }
-        }
-    }
-
-    /// What the conversation demands of a model, whatever the policy adds.
-    fn needs(&self, length: Need) -> Vec<Need> {
-        let mut content = self.context.iter().flat_map(|message| &message.content);
-        let images = content.any(|content| matches!(content, Content::Image { .. }));
-
-        [
-            (!self.tools.specs.is_empty()).then_some(Need::Capability(Capability::Tools)),
-            images.then_some(Need::Capability(Capability::Vision)),
-            Some(length),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-
-    fn estimate_input(&self) -> u64 {
-        let fixed = self.config.system.as_ref().map_or(0, String::len)
-            + self
-                .tools
-                .specs
-                .iter()
-                .map(|tool| {
-                    tool.name.len() + tool.description.len() + tool.input_schema.to_string().len()
-                })
-                .sum::<usize>();
-        let messages = self
-            .context
-            .iter()
-            .map(|message| estimate(&message.content));
-        messages.sum::<u64>() + tokens(fixed)
+        estimate_all(&self.context) + tokens(system + tools.sum::<usize>())
     }
 
     /// Returns whether the conversation was shortened.
@@ -533,24 +512,53 @@ impl Agent {
         moment: Moment,
         cancel: &CancellationToken,
         out: &mut Emitter,
-    ) -> bool {
+    ) -> Result<bool, Outcome> {
         let Some(compactor) = &self.config.compactor else {
-            return false;
+            return Ok(false);
+        };
+        let mut answers = self.history.iter().rev();
+        let model = answers.find_map(|message| message.model.as_ref());
+        let session_pin = self.handle.session_pin();
+        let view = ContextView {
+            messages: &self.context,
+            tokens: self.size(),
+            window: model.and_then(|model| self.client.window(model)),
+            files: &self.files,
+            data_class: self.config.data_class,
+            session_pin: session_pin.as_ref(),
         };
         let shorter = tokio::select! {
-            shorter = compactor.compact(moment, &self.context) => shorter,
-            () = cancel.cancelled() => None,
+            shorter = compactor.compact(moment, &view) => shorter,
+            () = cancel.cancelled() => Ok(None),
         };
-        let Some(shorter) = shorter else { return false };
-        let (before, after) = (self.context.len(), shorter.len());
-        self.context = shorter;
+        let context = match shorter {
+            Ok(Some(shorter)) => without_reasoning(&shorter),
+            Ok(None) => return Ok(false),
+            Err(reason) => {
+                out.emit(EventKind::CompactionFailed { moment, reason })
+                    .await;
+                return Ok(false);
+            }
+        };
+        let (before, after) = (self.context.len(), context.len());
+        self.store(|| Record::Compacted {
+            moment,
+            context: context.clone(),
+        })?;
+        self.context = context;
+        self.measured = None;
         out.emit(EventKind::Compacted {
             moment,
             before,
             after,
         })
         .await;
-        true
+        Ok(true)
+    }
+
+    /// Writes to the session file, if there is one. Nothing happens that could not be written.
+    fn store(&self, record: impl FnOnce() -> Record) -> Result<(), Outcome> {
+        self.handle.record(record).map_err(|error| unsaved(&error))
     }
 
     fn append(&mut self, message: Message) {
@@ -558,47 +566,35 @@ impl Agent {
         self.history.push(message);
     }
 
-    /// Adds messages to the conversation, then announces them.
-    async fn commit(&mut self, messages: Vec<Message>, out: &mut Emitter) {
+    /// Stores messages and adds them to the conversation, then announces them.
+    async fn commit(&mut self, messages: Vec<Message>, out: &mut Emitter) -> Result<(), Outcome> {
         for message in &messages {
+            self.store(|| Record::Message {
+                message: message.clone(),
+                tokens: None,
+                step: None,
+                imported: false,
+            })?;
             self.append(message.clone());
         }
         for message in messages {
             out.emit(EventKind::Message(message)).await;
         }
+        Ok(())
+    }
+
+    /// Takes over the state of the session file.
+    fn adopt(&mut self, replay: Replay) {
+        self.history = replay.messages();
+        self.context = replay.context;
+        self.measured = replay.measured;
+        self.files = replay.files;
     }
 }
 
-/// Passes on one answer's events. On cancellation the provider is told by closing the channel, so
-/// it can return what it has; `None` means it did not within the grace period.
-async fn stream(
-    provider: &dyn Provider,
-    request: &Request,
-    cancel: &CancellationToken,
-    grace: Duration,
-    out: &mut Emitter,
-) -> Option<Result<Completion, ProviderError>> {
-    let (sender, mut events) = mpsc::channel(64);
-    let mut answer = provider.stream(request, sender);
-    let mut deadline = None;
-    let answer = loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled(), if deadline.is_none() => {
-                events.close();
-                deadline = Some(Instant::now() + grace);
-            }
-            Some(event) = events.recv() => out.emit(EventKind::Model(event)).await,
-            answer = &mut answer => break Some(answer),
-            () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                break None;
-            }
-        }
-    };
-    while let Ok(event) = events.try_recv() {
-        out.emit(EventKind::Model(event)).await;
-    }
-    answer
+fn unsaved(error: &StoreError) -> Outcome {
+    let reason = format!("the conversation could not be saved: {error}");
+    Outcome::Failed { reason }
 }
 
 fn call(content: &Content) -> Option<Call> {
@@ -614,29 +610,4 @@ fn call(content: &Content) -> Option<Call> {
         }),
         _ => None,
     }
-}
-
-/// Bytes per token, times two. Current models average about 2.5 bytes of English per token, and
-/// too high a count is safer than too low a one.
-const HALF_BYTES_PER_TOKEN: usize = 5;
-
-/// A rough token count. Real counts replace it with FR-4.3.
-fn estimate(content: &[Content]) -> u64 {
-    let bytes = content.iter().map(|content| match content {
-        Content::Text { text } => text.len(),
-        // Providers scale images down, so their size in bytes says little.
-        Content::Image { .. } => 8000,
-        Content::Reasoning { text, opaque } => text
-            .len()
-            .max(opaque.as_ref().map_or(0, |opaque| opaque.data.len())),
-        Content::ToolCall {
-            name, arguments, ..
-        } => name.len() + arguments.to_string().len(),
-        Content::ToolResult { output, .. } => output.len(),
-    });
-    tokens(bytes.sum())
-}
-
-fn tokens(bytes: usize) -> u64 {
-    (bytes * 2).div_ceil(HALF_BYTES_PER_TOKEN) as u64
 }

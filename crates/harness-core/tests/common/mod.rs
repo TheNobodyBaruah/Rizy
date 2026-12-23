@@ -162,6 +162,9 @@ pub struct Fake {
     pub name: &'static str,
     pub exclusive: bool,
     pub resource: Option<&'static str>,
+    pub reads: Option<&'static str>,
+    /// Instead of the usual one.
+    pub schema: Option<Value>,
     pub work: Box<Work>,
 }
 
@@ -170,12 +173,16 @@ impl Tool for Fake {
         self.name
     }
 
+    fn version(&self) -> &'static str {
+        "1.2.0"
+    }
+
     fn description(&self) -> &'static str {
         "A test tool."
     }
 
     fn input_schema(&self) -> Value {
-        json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]})
+        self.schema.clone().unwrap_or_else(|| json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}))
     }
 
     fn is_exclusive(&self, _: &Value) -> bool {
@@ -184,6 +191,10 @@ impl Tool for Fake {
 
     fn resources(&self, _: &Value) -> Vec<String> {
         self.resource.iter().map(ToString::to_string).collect()
+    }
+
+    fn reads(&self, _: &Value) -> Vec<String> {
+        self.reads.iter().map(ToString::to_string).collect()
     }
 
     fn run(
@@ -207,6 +218,8 @@ where
         name,
         exclusive: false,
         resource: None,
+        reads: None,
+        schema: None,
         work,
     }
 }

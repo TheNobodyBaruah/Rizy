@@ -76,7 +76,11 @@ fn the_core_never_names_a_model() {
 #[test]
 fn every_crate_opts_in_to_the_rules_and_lints() {
     for entry in fs::read_dir(crates()).unwrap() {
-        let dir = entry.unwrap().path();
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue; // left by an editor or another tool; no crate is named like this
+        }
+        let dir = entry.path();
         let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
         assert!(
             manifest.contains("[lints]\nworkspace = true"),

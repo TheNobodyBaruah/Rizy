@@ -359,3 +359,20 @@ async fn a_request_that_may_have_been_answered_is_not_repeated() {
     assert!(matches!(silent.run("go").await, Outcome::Failed { .. }));
     assert_eq!(silent.provider.count(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn reading_waits_for_an_earlier_change_but_not_for_another_reader() {
+    let log = Log::default();
+    let write = Fake {
+        resource: Some("a"),
+        ..sleeper("write", &log)
+    };
+    let read = Fake {
+        reads: Some("a"),
+        ..sleeper("read", &log)
+    };
+    let calls = vec![("write", n(30)), ("read", n(20)), ("read", n(10))];
+    let mut rig = rig(vec![Step::Calls(calls)], vec![write, read]);
+    rig.run("go").await;
+    assert_eq!(log.entries(), ["+30", "-30", "+20", "+10", "-10", "-20"]);
+}

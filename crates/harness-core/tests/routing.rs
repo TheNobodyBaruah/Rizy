@@ -41,7 +41,9 @@ async fn a_session_choice_made_during_a_batch_applies_to_the_next_turn() {
     let told = std::sync::Mutex::new(told);
     let switch = fake("switch", move |_, _| {
         let handle = told.lock().unwrap().try_recv().unwrap();
-        handle.set_session_pin(Some("acme/small".parse().unwrap()));
+        handle
+            .set_session_pin(Some("acme/small".parse().unwrap()))
+            .unwrap();
         async { Ok(ToolOutput::text("switched")) }
     });
     let steps = vec![Step::Calls(vec![("switch", n(1)), ("echo", n(1))]), calls()];
@@ -49,7 +51,7 @@ async fn a_session_choice_made_during_a_batch_applies_to_the_next_turn() {
     tell.send(rig.handle.clone()).unwrap();
     rig.run("go").await;
     assert_eq!(models(&rig), ["acme/large", "acme/small", "acme/small"]);
-    rig.handle.set_session_pin(None);
+    rig.handle.set_session_pin(None).unwrap();
     rig.run("again").await;
     assert_eq!(models(&rig)[3], "acme/large", "clearing it falls through");
 }
@@ -240,4 +242,21 @@ fn a_workspace_cannot_give_subagents_a_fresh_share_of_the_users_budget() {
     let again = ledger.for_child().reserve(&model, "plan", 0.9);
     assert_eq!(again.err(), Some(BudgetLimit::Campaign));
     assert!((ledger.spend().total_usd - 0.9).abs() < 1e-9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_request_that_may_have_been_answered_is_charged() {
+    for (error, usd) in [
+        (harness_ai::ProviderError::Malformed("odd".into()), 0.0),
+        (harness_ai::ProviderError::NoReply("timed out".into()), 0.1),
+    ] {
+        let mut rig = rig_with(vec![Step::Fail(error)], vec![], "", |config| {
+            config.limits.max_output_tokens = 1000;
+        });
+        let report = rig
+            .agent
+            .run(Some("go".into()), RunOptions::default())
+            .await;
+        assert!((report.spend.total_usd - usd).abs() < 1e-9, "{:?}", report);
+    }
 }

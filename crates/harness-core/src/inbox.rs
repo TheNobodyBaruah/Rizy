@@ -1,5 +1,7 @@
+use crate::session::{Record, SessionLog};
 use harness_ai::Message;
 use harness_route::Pin;
+use harness_store::StoreError;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -24,7 +26,8 @@ pub enum Delivery {
     NextRun,
 }
 
-/// Talks to an agent from outside, also while it runs.
+/// Talks to an agent from outside, also while it runs. A stored session stays locked until the
+/// agent and all of its handles are gone.
 #[derive(Clone, Debug, Default)]
 pub struct Handle(Arc<Mutex<State>>);
 
@@ -34,6 +37,8 @@ struct State {
     steering: VecDeque<Message>,
     follow_ups: VecDeque<Message>,
     session_pin: Option<Pin>,
+    /// Where the conversation is stored, if it is.
+    log: Option<SessionLog>,
 }
 
 impl Handle {
@@ -53,8 +58,37 @@ impl Handle {
 
     /// Sets the model for every later turn of this session; `None` clears it. A turn that has
     /// started keeps its model.
-    pub fn set_session_pin(&self, pin: Option<Pin>) {
-        self.lock().session_pin = pin;
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the choice could not be stored. It then has no effect.
+    pub fn set_session_pin(&self, pin: Option<Pin>) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        if let Some(log) = &mut state.log {
+            log.append(Record::Pin { model: pin.clone() })?;
+        }
+        state.session_pin = pin;
+        Ok(())
+    }
+
+    pub(crate) fn for_session(log: SessionLog, session_pin: Option<Pin>) -> Self {
+        let state = State {
+            session_pin,
+            log: Some(log),
+            ..State::default()
+        };
+        Self(Arc::new(Mutex::new(state)))
+    }
+
+    /// Stores a record, if this conversation is stored at all.
+    pub(crate) fn record(&self, record: impl FnOnce() -> Record) -> Result<(), StoreError> {
+        match &mut self.lock().log {
+            Some(log) => log.append(record()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn with_log<T>(&self, work: impl FnOnce(&mut SessionLog) -> T) -> Option<T> {
+        self.lock().log.as_mut().map(work)
     }
 
     pub(crate) fn session_pin(&self) -> Option<Pin> {

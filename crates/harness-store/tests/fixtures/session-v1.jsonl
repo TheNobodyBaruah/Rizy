@@ -1,0 +1,3 @@
+{"schema":"rizy.session/1","session":"01KD5Q3V7E8Z4Y6X2W0T9S8R7Q"}
+{"id":"01KD5Q3V7E8Z4Y6X2W0T9S8R7R","parent":null,"text":"first"}
+{"id":"01KD5Q3V7E8Z4Y6X2W0T9S8R7S","parent":"01KD5Q3V7E8Z4Y6X2W0T9S8R7R","text":"second"}

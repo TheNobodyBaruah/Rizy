@@ -31,4 +31,4 @@ The limit on turns applies to all of these. Every way to end has its own `Outcom
 
 **Long conversations.** If a conversation has outgrown every allowed model, or the provider says it is too long, the compactor gets one chance and the request goes out once more.
 
-**Not here yet.** `Compactor` is only an interface; FR-4.3 supplies the real one. Local servers are still not registered at runtime (FR-2.4): the core takes a fixed list of providers, and the interfaces that assemble it come in phase 7.
+**Not here yet.** The real compactor and stored sessions are in [0006](0006-sessions-and-storage.md). Local servers are still not registered at runtime (FR-2.4): the core takes a fixed list of providers, and the interfaces that assemble it come in phase 7.

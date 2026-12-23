@@ -1,6 +1,7 @@
-use crate::Outcome;
+use crate::{Files, Outcome};
 use harness_ai::{BoxFuture, Message};
-use serde::Serialize;
+use harness_route::{DataClass, Pin};
+use serde::{Deserialize, Serialize};
 
 /// Lets the host follow and steer a run.
 pub trait Hooks: Send + Sync {
@@ -40,7 +41,7 @@ pub enum TurnDecision {
 }
 
 /// When compaction is considered (FR-4.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Moment {
     /// Before a new prompt joins an existing conversation.
@@ -51,13 +52,35 @@ pub enum Moment {
     Overflow,
 }
 
+/// What a compactor can go by.
+#[derive(Clone, Copy, Debug)]
+pub struct ContextView<'a> {
+    /// What is sent to models.
+    pub messages: &'a [Message],
+    /// Its size with the instructions and tools: as the provider counted it, plus an estimate for
+    /// what came later.
+    pub tokens: u64,
+    /// The context window of the model that answered last.
+    pub window: Option<u32>,
+    /// Every file the agent has used, whatever was shortened since.
+    pub files: &'a Files,
+    /// How sensitive the conversation is.
+    pub data_class: Option<DataClass>,
+    /// The model the user chose for the session.
+    pub session_pin: Option<&'a Pin>,
+}
+
 /// Shortens the conversation that is sent to models.
 pub trait Compactor: Send + Sync {
-    /// Returns a replacement for `messages`, or `None` to leave them. Every tool call in it must
-    /// be followed by its results. The agent's stored history is not affected.
+    /// Returns a replacement for the messages, or `None` to leave them. Every tool call in it
+    /// must be followed by its results. Reasoning is removed from it, since signatures cover
+    /// what came before them. The agent's stored history is not affected.
+    ///
+    /// # Errors
+    /// Returns what went wrong. The conversation then stays as it is.
     fn compact<'a>(
         &'a self,
         moment: Moment,
-        messages: &'a [Message],
-    ) -> BoxFuture<'a, Option<Vec<Message>>>;
+        view: &'a ContextView<'a>,
+    ) -> BoxFuture<'a, Result<Option<Vec<Message>>, String>>;
 }
