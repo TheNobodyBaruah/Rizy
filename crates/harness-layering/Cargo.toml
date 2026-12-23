@@ -1,0 +1,13 @@
+[package]
+name = "harness-layering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Dependencies point downward only. The allowed list for each crate is in
+# crates/harness-layering/src/lib.rs; docs/adr/0001-layering.md says why.
+[dependencies]
