@@ -1,0 +1,32 @@
+{
+  "$defs": {
+    "ToolSpec": {
+      "description": "A tool the model may call.",
+      "properties": {
+        "description": {
+          "description": "What it does, for the model.",
+          "type": "string"
+        },
+        "input_schema": {
+          "description": "JSON Schema of its arguments."
+        },
+        "name": {
+          "description": "Tool name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "input_schema"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "items": {
+    "$ref": "#/$defs/ToolSpec"
+  },
+  "title": "Array_of_ToolSpec",
+  "type": "array"
+}

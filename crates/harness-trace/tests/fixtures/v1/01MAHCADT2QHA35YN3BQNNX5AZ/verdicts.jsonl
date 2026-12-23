@@ -1,0 +1,3 @@
+{"line":"graded","schema":"rizy.trace/1","step_id":"01MAHCADTGM7DXG6HMYA98JP6M","grader":"grader","grader_version":"1","at_ms":1798027163645,"kind":"oracle","oracle":"count","version":"1","pass":true}
+{"line":"graded","schema":"rizy.trace/1","step_id":"01MAHCADTGM7DXG6HMYA98JP6M","grader":"grader","grader_version":"1","at_ms":1798027163668,"kind":"rubric","rubric":"clarity","rubric_version":"3","score":0.5,"sample_size":20}
+{"line":"graded","schema":"rizy.trace/1","step_id":"01MAHCADTGM7DXG6HMYA98JP6M","grader":"grader","grader_version":"1","at_ms":1798027163683,"kind":"human","pass":null,"note":"Good."}

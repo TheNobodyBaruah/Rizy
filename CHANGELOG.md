@@ -10,3 +10,4 @@
 - When a provider is busy, the error now quotes its explanation.
 - Conversations can be stored in a file and continued after a crash, with interrupted tool calls repaired and nothing stored ever rewritten. Long conversations are summarised before they outgrow the model. No command uses this yet.
 - Added storage for large files addressed by content, tables that can be queried with SQL, resumable jobs, an audit log, a record of where every result came from, and a ledger of candidates that were already evaluated. No command uses these yet.
+- Work can be recorded: what each model was asked and answered, which model was chosen and why, tool calls, costs and times. Recording is off unless you turn it on, stays on your machine, leaves out credentials, and old recordings are deleted by age and size. Recorded work can be graded, exported, checked against a changed harness, given to another model, or continued from any step. No command uses this yet.

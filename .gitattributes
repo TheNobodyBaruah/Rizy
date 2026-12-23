@@ -1,0 +1,2 @@
+# These files are found by a hash of their content, so not a byte may change.
+crates/harness-trace/tests/fixtures/** -text

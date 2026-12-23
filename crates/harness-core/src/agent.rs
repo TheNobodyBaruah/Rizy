@@ -5,6 +5,7 @@ use crate::{
     archive::Asked,
     batch::{Call, Toolbox},
     event::Emitter,
+    recording::{ending, name, unrecorded},
     request::{Answer, Client, Job, estimate_all, tokens},
     session::{Record, Replay, Setup, without_reasoning},
 };
@@ -12,6 +13,7 @@ use harness_ai::{Completion, Content, Message, Provider, Role, StopReason};
 use harness_ext::Tool;
 use harness_route::{Ask, DataClass, Pin, Router};
 use harness_store::StoreError;
+use harness_trace::{self as trace, Begin, Happened, Level, Tracer};
 use harness_types::Id;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -47,6 +49,9 @@ pub struct Config {
     pub compactor: Option<Arc<dyn Compactor>>,
     /// Records what tools make. Without it, calls that make something fail.
     pub archive: Option<Archive>,
+    /// Records what the agent does, for later judgement. Off unless the user wants it. Give a
+    /// subagent [`Tracer::child`] of its parent's.
+    pub tracer: Tracer,
 }
 
 impl Config {
@@ -68,6 +73,7 @@ impl Config {
             hooks: Arc::new(NoHooks),
             compactor: None,
             archive: None,
+            tracer: Tracer::off(),
         }
     }
 }
@@ -168,6 +174,13 @@ impl Agent {
     /// # Errors
     /// Returns [`SetupError`] if the tools are unusable.
     pub fn new(mut config: Config, events: mpsc::Sender<AgentEvent>) -> Result<Self, SetupError> {
+        let Identity { agent, depth } = config.identity;
+        let role = config.role.clone();
+        config.tracer.set_agent(trace::Agent {
+            id: agent,
+            role,
+            depth,
+        });
         Ok(Self {
             tools: Toolbox::new(std::mem::take(&mut config.tools), config.archive.take())?,
             client: Client::new(&config),
@@ -207,6 +220,12 @@ impl Agent {
         }
         let replay = log.replay();
         agent.config.data_class = replay.class;
+        if agent.config.tracer.level() > Level::Off {
+            // Before anything else is recorded, so that it is known where that belongs.
+            log.begin_branch().map_err(failed)?;
+        }
+        let tracer = &agent.config.tracer;
+        tracer.resume(log.id(), &log.branch(), log.last_step());
         agent.handle = Handle::for_session(log, replay.pin.clone());
         agent.adopt(replay);
         Ok(agent)
@@ -359,7 +378,8 @@ impl Agent {
         }
     }
 
-    /// One answer from a model, and the tools it asks for.
+    /// One answer from a model, and the tools it asks for. If recording is on, nothing is sent
+    /// that could not be recorded, and a step that could not be recorded ends the run.
     async fn turn(
         &mut self,
         turn: u32,
@@ -368,6 +388,37 @@ impl Agent {
         out: &mut Emitter,
     ) -> Result<Turn, Outcome> {
         let step = Id::generate();
+        let tracer = self.config.tracer.clone();
+        let branch = match tracer.level() {
+            Level::Off => None,
+            _ => self.handle.with_log(|log| log.branch()),
+        };
+        let begin = Begin {
+            step,
+            turn,
+            data_class: self.config.data_class,
+            branch: branch.as_deref(),
+        };
+        tracer.begin(begin).map_err(|error| unrecorded(&error))?;
+        let result = self.answer_turn(turn, step, pin, cancel, out).await;
+        if let Err(Outcome::Failed { reason }) = &result {
+            tracer.error(reason);
+        }
+        // The conversation is whole by now, whatever happens to the record.
+        let recorded = tracer.finish(ending(&result));
+        let ended = result?;
+        recorded.map_err(|error| unrecorded(&error))?;
+        Ok(ended)
+    }
+
+    async fn answer_turn(
+        &mut self,
+        turn: u32,
+        step: Id,
+        pin: Option<Pin>,
+        cancel: &CancellationToken,
+        out: &mut Emitter,
+    ) -> Result<Turn, Outcome> {
         out.emit(EventKind::TurnStarted { turn, step }).await;
         let answer = match self.ask(pin.clone(), cancel, out).await {
             Err(Outcome::ContextOverflow) => {
@@ -441,9 +492,10 @@ impl Agent {
             });
         };
         let asked = Asked { model, step };
+        let records = (&self.handle, &self.config.tracer);
         let batch = self
             .tools
-            .run(calls, asked, cancel, grace, &self.handle, out)
+            .run(calls, asked, cancel, grace, records, out)
             .await;
         self.in_batch = false;
         // The answer joins the history together with its results, so calls are never unanswered.
@@ -489,6 +541,7 @@ impl Agent {
             tokens: self.size(),
             max_output_tokens: self.config.limits.max_output_tokens,
             can_shorten: self.config.compactor.is_some(),
+            tracer: &self.config.tracer,
         };
         self.client.ask(job, cancel, out).await
     }
@@ -519,6 +572,7 @@ impl Agent {
         let mut answers = self.history.iter().rev();
         let model = answers.find_map(|message| message.model.as_ref());
         let session_pin = self.handle.session_pin();
+        let tracer = self.config.tracer.beside();
         let view = ContextView {
             messages: &self.context,
             tokens: self.size(),
@@ -526,15 +580,24 @@ impl Agent {
             files: &self.files,
             data_class: self.config.data_class,
             session_pin: session_pin.as_ref(),
+            tracer: &tracer,
         };
         let shorter = tokio::select! {
             shorter = compactor.compact(moment, &view) => shorter,
-            () = cancel.cancelled() => Ok(None),
+            () = cancel.cancelled() => {
+                // Whatever it was doing has been dropped.
+                let recorded = tracer.finish(trace::Outcome::Cancelled);
+                recorded.map_err(|error| unrecorded(&error))?;
+                Ok(None)
+            }
         };
         let context = match shorter {
             Ok(Some(shorter)) => without_reasoning(&shorter),
             Ok(None) => return Ok(false),
             Err(reason) => {
+                self.config.tracer.happened(|| Happened::CompactionFailed {
+                    moment: name(moment),
+                });
                 out.emit(EventKind::CompactionFailed { moment, reason })
                     .await;
                 return Ok(false);
@@ -547,6 +610,11 @@ impl Agent {
         })?;
         self.context = context;
         self.measured = None;
+        self.config.tracer.happened(|| Happened::Compaction {
+            moment: name(moment),
+            before,
+            after,
+        });
         out.emit(EventKind::Compacted {
             moment,
             before,
@@ -576,11 +644,24 @@ impl Agent {
                 imported: false,
             })?;
             self.append(message.clone());
+            self.config.tracer.arrived(message);
         }
         for message in messages {
             out.emit(EventKind::Message(message)).await;
         }
         Ok(())
+    }
+
+    /// Starts from a recorded conversation.
+    pub(crate) fn seed(&mut self, messages: Vec<Message>, measured: Option<(u64, usize)>) {
+        self.history.clone_from(&messages);
+        self.context = messages;
+        self.measured = measured;
+    }
+
+    /// Sets the limit for the runs to come.
+    pub(crate) fn limit_turns(&mut self, turns: u32) {
+        self.config.limits.max_turns = turns;
     }
 
     /// Takes over the state of the session file.

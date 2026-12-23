@@ -7,7 +7,10 @@ use harness_route::{DataClass, Pin};
 use harness_store::{Session, StoreError};
 use harness_types::Id;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+};
 
 /// Files the agent has used, as its tools name them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +140,44 @@ impl SessionLog {
     #[must_use]
     pub fn points(&self) -> Vec<(Id, Message)> {
         self.replay().history
+    }
+
+    /// The session's identifier.
+    #[must_use]
+    pub fn id(&self) -> Id {
+        self.session.id()
+    }
+
+    /// Gives a new branch its first entry, which names it. The entry repeats the user's choice of
+    /// model and changes nothing.
+    pub(crate) fn begin_branch(&mut self) -> Result<(), StoreError> {
+        let mut entries = self.session.entries().iter();
+        if self.tip.is_some() && entries.any(|entry| entry.parent == self.tip) {
+            let model = self.replay().pin;
+            self.append(Record::Pin { model })?;
+        }
+        Ok(())
+    }
+
+    /// `main`, or the first entry of the latest branch that leads here.
+    pub(crate) fn branch(&self) -> String {
+        let path = self.tip.and_then(|tip| self.session.path_to(tip).ok());
+        let mut first = HashMap::new();
+        for entry in self.session.entries() {
+            first.entry(entry.parent).or_insert(entry.id);
+        }
+        let mut path = path.unwrap_or_default().into_iter().rev();
+        let branched = path.find(|entry| first.get(&entry.parent) != Some(&entry.id));
+        branched.map_or_else(|| "main".into(), |entry| entry.id.to_string())
+    }
+
+    /// The step that gave the latest answer.
+    pub(crate) fn last_step(&self) -> Option<Id> {
+        let path = self.tip.and_then(|tip| self.session.path_to(tip).ok())?;
+        path.into_iter().rev().find_map(|entry| match &entry.data {
+            Record::Message { step, .. } => *step,
+            _ => None,
+        })
     }
 
     /// Lines of the file that could not be read, counted from 1.

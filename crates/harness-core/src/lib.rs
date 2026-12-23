@@ -11,6 +11,8 @@ mod event;
 mod hooks;
 mod inbox;
 mod ledger;
+mod recording;
+mod replay;
 mod request;
 mod session;
 mod summary;
@@ -23,6 +25,7 @@ pub use harness_store::StoreError;
 pub use hooks::{Compactor, ContextView, Hooks, Moment, NoHooks, TurnDecision, TurnReport};
 pub use inbox::{Delivery, Handle, QueueMode};
 pub use ledger::{BudgetLimit, Ledger, Reservation, Spend};
+pub use replay::{Divergence, ReplayError, Rerun, Verified, fork, rerun, verify};
 pub use session::{Files, SessionLog};
 pub use summary::Summarizer;
 /// Stops a run and everything it started.
@@ -30,3 +33,5 @@ pub use tokio_util::sync::CancellationToken;
 
 /// Model selection, for the crates above.
 pub use harness_route as route;
+/// Recording, for the crates above.
+pub use harness_trace as trace;

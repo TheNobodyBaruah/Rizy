@@ -1,6 +1,7 @@
 use crate::{Files, Outcome};
 use harness_ai::{BoxFuture, Message};
 use harness_route::{DataClass, Pin};
+use harness_trace::Tracer;
 use serde::{Deserialize, Serialize};
 
 /// Lets the host follow and steer a run.
@@ -68,6 +69,8 @@ pub struct ContextView<'a> {
     pub data_class: Option<DataClass>,
     /// The model the user chose for the session.
     pub session_pin: Option<&'a Pin>,
+    /// Records requests that the compactor makes, if recording is on.
+    pub tracer: &'a Tracer,
 }
 
 /// Shortens the conversation that is sent to models.

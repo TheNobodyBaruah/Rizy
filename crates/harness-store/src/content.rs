@@ -87,6 +87,47 @@ impl ContentStore {
         self.path(hash).is_file()
     }
 
+    /// Everything in the store, with its size in bytes.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Io`] if a folder cannot be read.
+    pub fn list(&self) -> Result<Vec<(ContentHash, u64)>, StoreError> {
+        let read = |folder: &Path| -> Result<Vec<fs::DirEntry>, StoreError> {
+            let entries = fs::read_dir(folder).and_then(Iterator::collect);
+            entries.map_err(|error| io_error(folder, error))
+        };
+        let mut found = Vec::new();
+        for folder in read(&self.root)?
+            .into_iter()
+            .filter(|entry| entry.path().is_dir())
+        {
+            for file in read(&folder.path())? {
+                let (start, end) = (folder.file_name(), file.file_name());
+                let name = format!(
+                    "blake3:{}{}",
+                    start.to_string_lossy(),
+                    end.to_string_lossy()
+                );
+                if let Ok(hash) = name.parse() {
+                    let size = file
+                        .metadata()
+                        .map_err(|error| io_error(&file.path(), error))?;
+                    found.push((hash, size.len()));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Deletes content. Only do this when nothing refers to it any more.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if it is not there or cannot be deleted.
+    pub fn remove(&self, hash: ContentHash) -> Result<(), StoreError> {
+        let path = self.path(hash);
+        fs::remove_file(&path).map_err(|error| missing(&path, hash, error))
+    }
+
     pub(crate) fn temporary(&self) -> Result<NamedTempFile, StoreError> {
         NamedTempFile::new_in(&self.root).map_err(|error| io_error(&self.root, error))
     }
