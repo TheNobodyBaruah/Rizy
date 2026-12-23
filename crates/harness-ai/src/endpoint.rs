@@ -241,13 +241,15 @@ async fn refusal(response: &mut HttpResponse) -> ProviderError {
     let too_long = ["context length", "context window", "prompt is too long"];
     match response.status {
         401 | 403 => ProviderError::Unauthorized(message),
-        429 | 503 | 529 => {
+        status @ (429 | 503 | 529) => {
             let header = response
                 .headers
                 .iter()
                 .find(|(name, _)| name == "retry-after");
             let seconds = header.and_then(|(_, value)| value.parse().ok());
             ProviderError::RateLimited {
+                status,
+                message,
                 retry_after: seconds.map(Duration::from_secs),
             }
         }

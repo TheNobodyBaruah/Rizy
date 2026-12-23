@@ -84,8 +84,12 @@ pub struct Completion {
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     /// Too many requests, or the provider is overloaded. Worth retrying later.
-    #[error("the provider is limiting requests (retry after: {retry_after:?})")]
+    #[error("the provider cannot take requests now (status {status}): {message}")]
     RateLimited {
+        /// HTTP status.
+        status: u16,
+        /// The provider's explanation.
+        message: String,
         /// How long the provider asked callers to wait.
         retry_after: Option<Duration>,
     },
