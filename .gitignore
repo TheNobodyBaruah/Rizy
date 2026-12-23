@@ -1,0 +1,10 @@
+target/
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# DrugBank data: licensed, and too large for git
+/drugbank_full_database.xml
+/archive.zip
+/archive/
