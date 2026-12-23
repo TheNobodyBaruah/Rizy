@@ -1,6 +1,7 @@
+use crate::{Command, Ended, NotRun, RunCommand};
 use harness_types::ContentHash;
 use serde_json::Value;
-use std::pin::Pin;
+use std::{fmt, pin::Pin, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -132,11 +133,20 @@ pub struct Progress {
 }
 
 /// What a running call can use.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ToolContext {
     call_id: String,
     cancel: CancellationToken,
     progress: mpsc::Sender<Progress>,
+    runner: Arc<dyn RunCommand>,
+}
+
+impl fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("call_id", &self.call_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ToolContext {
@@ -146,11 +156,13 @@ impl ToolContext {
         call_id: String,
         cancel: CancellationToken,
         progress: mpsc::Sender<Progress>,
+        runner: Arc<dyn RunCommand>,
     ) -> Self {
         Self {
             call_id,
             cancel,
             progress,
+            runner,
         }
     }
 
@@ -168,6 +180,16 @@ impl ToolContext {
         };
         // Nobody listening is not the tool's problem.
         let _ = self.progress.send(progress).await;
+    }
+
+    /// Runs a command in the sandbox. This is the only way for a tool to start a program. When the
+    /// call is cancelled, the command is stopped with everything it started.
+    ///
+    /// # Errors
+    /// Returns [`NotRun`] if the command did not run. The call then fails, whatever the tool
+    /// makes of it.
+    pub async fn run(&self, command: Command) -> Result<Ended, NotRun> {
+        self.runner.run(command).await
     }
 
     /// Waits until the call should stop.

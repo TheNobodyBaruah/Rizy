@@ -110,6 +110,8 @@ pub struct ToolEnd<'a> {
     pub read: &'a [ContentHash],
     /// Provenance records of what it made.
     pub written: &'a [ContentHash],
+    /// Where it ran. Ignored if it did not run.
+    pub sandbox_tier: Option<&'a str>,
 }
 
 impl Tracer {
@@ -486,6 +488,7 @@ impl Tracer {
             let began = open.calls[call];
             tool.ms = began.map(millis);
             tool.finishes = end.finishes;
+            tool.sandbox_tier = began.and(end.sandbox_tier).map(Into::into);
             tool.exit = match began {
                 None => Exit::NotRun,
                 Some(_) if end.is_error => Exit::Error,

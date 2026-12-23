@@ -14,6 +14,7 @@ mod ledger;
 mod recording;
 mod replay;
 mod request;
+mod safety;
 mod session;
 mod summary;
 
@@ -26,6 +27,7 @@ pub use hooks::{Compactor, ContextView, Hooks, Moment, NoHooks, TurnDecision, Tu
 pub use inbox::{Delivery, Handle, QueueMode};
 pub use ledger::{BudgetLimit, Ledger, Reservation, Spend};
 pub use replay::{Divergence, ReplayError, Rerun, Verified, fork, rerun, verify};
+pub use safety::{Safety, StoredAudit};
 pub use session::{Files, SessionLog};
 pub use summary::Summarizer;
 /// Stops a run and everything it started.

@@ -1,6 +1,6 @@
 # Decisions so far
 
-Written on 2026-12-23, after phase 3. This is the overview: the reasons behind each design decision are in
+Written on 2026-12-23, during phase 4. This is the overview: the reasons behind each design decision are in
 `docs/adr/`, the specification is `Rizy — product requirements document.md`, and what changed is in
 `CHANGELOG.md`.
 
@@ -12,8 +12,11 @@ Written on 2026-12-23, after phase 3. This is the overview: the reasons behind e
 | 1 Model layer | FR-2, FR-3 | merged, pull request 2 |
 | 2 Agent core | FR-1 | merged, pull request 3 |
 | 3 Sessions and provenance | FR-4 | merged, pull request 4 |
-| 3 Recording and replay | FR-5 | commit `390fb70` on `phase-3-recording-and-replay`, not yet merged when this was written |
-| 4 Safety | FR-6 | next |
+| 3 Recording and replay | FR-5 | merged, pull requests 5 and 6 |
+| 4 Safety, part 1: the process sandbox | FR-6.1, 6.3, 6.5 | on `phase-4-sandbox` |
+| 4 Safety, part 2: safe paths and project trust | FR-6.2, 6.7 | next |
+| 4 Safety, part 3: the network gate | FR-6.6 | |
+| 4 Safety, part 4: virtual machines | FR-6.4 | |
 
 Only `rizy route explain` and `rizy route validate` can be run. Everything else is a library until
 the interfaces come in phase 7.
@@ -37,6 +40,11 @@ the interfaces come in phase 7.
 - GitHub is reached over SSH.
 - The key is read from a `.env` file, not typed into the terminal.
 - Real recordings come from NVIDIA NIM. Kimi timed out, so the model is Inkling.
+- The PRD's design may be changed for something better, but not what the project is for. Every change
+  is explained in [prd-changes.md](prd-changes.md).
+- Phase 4 is split into four pull requests.
+- The network gate opens HTTPS with a temporary certificate that only the sandbox trusts.
+- There is no real GPU sandbox until there is a machine to test it on. GPU jobs are refused.
 - The Anthropic adapter stays marked as untested against the real service.
 
 ## Design decisions
@@ -50,6 +58,7 @@ the interfaces come in phase 7.
 | Agent | History is always valid. Budgets are set aside before a request. Tools are defined in `harness-ext`. | [0005](adr/0005-agent-core.md) |
 | Sessions and storage | Records are written before anything happens, and only ever added. No tool is run again automatically. | [0006](adr/0006-sessions-and-storage.md) |
 | Recording | Off by default. A project can only lower the level. A prompt that cannot be recorded is not sent. | [0007](adr/0007-traces.md) |
+| Sandboxes | Without a working sandbox no tool runs. The core decides that, not the tool. | [0008](adr/0008-sandboxes.md) |
 
 Published trace formats in `docs/schemas/` and their fixtures never change. A change needs a new
 version with its own files. CI checks this on pull requests.
@@ -66,6 +75,13 @@ version with its own files. CI checks this on pull requests.
   hooks or by the user.
 - WSL ignores owner-only file permissions on `/mnt/c`, so sessions, traces and the database belong
   under `~/.rizy`.
+- The hooks and CI cannot use cgroups, but this computer does by default. After every change to the
+  sandbox, the user runs both of these in a terminal, with `CARGO_TARGET_DIR=~/.cache/rizy-target`:
+  `RIZY_TEST_CGROUPS=1 cargo test -p harness-sandbox --test process` and
+  `cargo test -p harness-sandbox -- --ignored`. Systemd once changed the arguments of programs, and
+  only these tests showed it.
+- A sandbox does not accept folders under `/mnt/c`. Projects that Rizy works on belong on the Linux
+  disk.
 
 ## Still open
 
@@ -76,7 +92,8 @@ version with its own files. CI checks this on pull requests.
 - **Budgets.** Totals are not kept when the program ends.
 - **Queued messages.** Not stored until they are delivered.
 - **Audit log.** Lowering a session's data class is noted in the session file only.
-- **Recording.** Nothing fills in the sandbox tier, approvals or oracle verdicts yet. Phase 4 adds
-  the sandbox tier.
+- **Recording.** Nothing fills in approvals or oracle verdicts yet.
+- **Audit log.** It is not signed yet. That comes with part 3 of phase 4.
+- **KVM.** The device exists under WSL, but the user has to join the group `kvm` before part 4.
 - **Local model servers.** They are found, but not registered while running (FR-2.4).
 - **Reference databases and InChIKeys.** They come with FR-10.

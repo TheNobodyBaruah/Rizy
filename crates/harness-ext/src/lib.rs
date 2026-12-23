@@ -1,5 +1,9 @@
 //! Tools, plugins, MCP and skills (FR-8).
 
+mod runner;
 mod tool;
 
+/// What a tool can ask to have run.
+pub use harness_types::{Command, Ended};
+pub use runner::{NotRun, RunCommand};
 pub use tool::{Artefact, BoxFuture, Progress, Tool, ToolContext, ToolFault, ToolOutput};

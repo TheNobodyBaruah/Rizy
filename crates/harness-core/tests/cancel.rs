@@ -6,8 +6,8 @@ mod common;
 use common::*;
 use harness_ai::{BoxFuture, Content, Event, Message, ProviderError};
 use harness_core::{
-    Agent, AgentEvent, CancellationToken, Compactor, Config, ContextView, EventKind, Hooks,
-    Identity, Moment, Outcome, RunOptions, TurnDecision, TurnReport,
+    Agent, AgentEvent, CancellationToken, Compactor, ContextView, EventKind, Hooks, Identity,
+    Moment, Outcome, RunOptions, TurnDecision, TurnReport,
 };
 use harness_ext::ToolOutput;
 use std::{fs, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
@@ -253,7 +253,7 @@ async fn finished_calls_keep_their_results() {
 #[tokio::test(start_paused = true)]
 async fn a_full_channel_does_not_block_a_cancellation() {
     let provider = scripted(vec![]);
-    let config = Config::new(router(""), vec![provider]);
+    let config = guarded(router(""), vec![provider]);
     let (send, events) = mpsc::channel(1);
     let mut agent = Agent::new(config, send).unwrap();
     let cancel = CancellationToken::new();
@@ -283,7 +283,7 @@ fn delegate(send: mpsc::Sender<AgentEvent>, depth: u32, log: Log) -> Fake {
             } else {
                 Step::Hold(Part::Text)
             };
-            let mut config = Config::new(router(""), vec![scripted(vec![step])]);
+            let mut config = guarded(router(""), vec![scripted(vec![step])]);
             config.identity = Identity::child(depth);
             config.tools = vec![Arc::new(deeper)];
             let mut agent = Agent::new(config, send).unwrap();
@@ -303,7 +303,7 @@ async fn cancelling_takes_down_the_whole_tree() {
     let provider = scripted(vec![Step::Calls(vec![("delegate", n(1))])]);
     let (send, mut events) = mpsc::channel(10_000);
     let log = Log::default();
-    let mut config = Config::new(router(""), vec![provider]);
+    let mut config = guarded(router(""), vec![provider]);
     config.tools = vec![Arc::new(delegate(send.clone(), 1, log.clone()))];
     let mut agent = Agent::new(config, send).unwrap();
     let cancel = CancellationToken::new();
@@ -391,7 +391,7 @@ async fn a_tool_that_never_stops_talking_can_be_cancelled() {
             context.report("still here").await;
         }
     });
-    let mut config = Config::new(
+    let mut config = guarded(
         router(""),
         vec![scripted(vec![Step::Calls(vec![("chatty", n(1)); 16])])],
     );

@@ -35,7 +35,7 @@ fn open(path: &Path, steps: Vec<Step>, change: impl FnOnce(&mut Config)) -> Rig 
         SessionLog::create(path)
     };
     let provider = scripted(steps);
-    let mut config = Config::new(router(""), vec![provider.clone()]);
+    let mut config = guarded(router(""), vec![provider.clone()]);
     config.tools = vec![Arc::new(echo())];
     change(&mut config);
     let (send, events) = mpsc::channel(10_000);
@@ -174,7 +174,7 @@ async fn an_earlier_point_can_be_continued_separately() {
     let after_a = points[1].0;
     let log = SessionLog::open_at(&path, after_a).unwrap();
     let provider = scripted(vec![Step::Say("c")]);
-    let config = Config::new(router(""), vec![provider]);
+    let config = guarded(router(""), vec![provider]);
     let mut agent = Agent::with_session(config, log, mpsc::channel(1000).0).unwrap();
     agent.run(Some("three".into()), RunOptions::default()).await;
     let expected = ["user: one", "model: a", "user: three", "model: c"];
@@ -467,7 +467,7 @@ async fn victim() {
     });
     let stuck = fake("stuck", |_, _| std::future::pending());
     let log = SessionLog::create(&path).unwrap();
-    let mut config = Config::new(router(""), vec![scripted(vec![step])]);
+    let mut config = guarded(router(""), vec![scripted(vec![step])]);
     config.tools = vec![Arc::new(echo()), Arc::new(deadly), Arc::new(stuck)];
     if point == "inside compaction" {
         config.compactor = Some(Arc::new(Deadly));
@@ -706,7 +706,7 @@ async fn sessions_from_every_released_version_still_mean_the_same() {
     );
     let sizes = Arc::new(Seen::default());
     let provider = scripted(vec![]);
-    let mut config = Config::new(router(""), vec![provider.clone()]);
+    let mut config = guarded(router(""), vec![provider.clone()]);
     config.compactor = Some(sizes.clone());
     // The same instructions and tools, so nothing is measured anew.
     config.system = Some("Be exact.".into());
@@ -776,7 +776,7 @@ async fn going_back_does_not_lower_the_data_class() {
     for reopened in [SessionLog::open_at, |path: &Path, _| SessionLog::open(path)] {
         let provider = scripted(vec![]);
         let (send, mut events) = mpsc::channel(1000);
-        let config = Config::new(router(""), vec![provider]);
+        let config = guarded(router(""), vec![provider]);
         let mut agent = Agent::with_session(config, reopened(&path, point).unwrap(), send).unwrap();
         agent.run(Some("two".into()), RunOptions::default()).await;
         let mut classes =

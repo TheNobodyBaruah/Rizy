@@ -53,6 +53,7 @@ impl Recorder {
     }
 
     /// Checks a recording with the configuration that `change` makes.
+    /// There is no sandbox, since nothing runs.
     async fn verify(&self, change: impl Fn(&mut Config)) -> harness_core::Verified {
         let models = scripted(vec![]).models.clone();
         verify(
@@ -208,7 +209,7 @@ fn summarizing(recorder: &Recorder, steps: Vec<Step>) -> Rig {
         output: 100,
         ..Usage::default()
     };
-    let mut config = Config::new(router(""), vec![provider.clone()]);
+    let mut config = guarded(router(""), vec![provider.clone()]);
     config.tracer = recorder.tracer.clone();
     config.tools = tools(vec![echo()]);
     config.compactor = Some(Arc::new(Summarizer::new(&config)));
@@ -255,7 +256,7 @@ async fn a_subagents_steps_follow_from_the_call_that_started_it() {
     let delegate = fake("delegate", move |_, _| {
         let tracer = tracer.child();
         async move {
-            let mut config = Config::new(router(""), vec![scripted(vec![Step::Say("inner")])]);
+            let mut config = guarded(router(""), vec![scripted(vec![Step::Say("inner")])]);
             config.identity = harness_core::Identity::child(1);
             config.tracer = tracer;
             let mut agent = Agent::new(config, mpsc::channel(1).0).unwrap();
@@ -281,7 +282,7 @@ async fn a_stored_session_keeps_its_trace_and_branches_are_named() {
     let path = recorder.dir.path().join("session.jsonl");
     let run = async |log: SessionLog, prompt: &str| {
         let tracer = Tracer::new(&recorder.config, None).unwrap();
-        let mut config = Config::new(router(""), vec![scripted(vec![])]);
+        let mut config = guarded(router(""), vec![scripted(vec![])]);
         config.tracer = tracer.clone();
         let mut agent = Agent::with_session(config, log, mpsc::channel(1).0).unwrap();
         agent.run(Some(prompt.into()), RunOptions::default()).await;
@@ -642,7 +643,7 @@ async fn runs_that_were_stopped_early_and_sessions_in_several_processes_repeat()
         (vec![Step::Say("two")], 100),
     ] {
         let tracer = Tracer::new(&recorder.config, None).unwrap();
-        let mut config = Config::new(router(""), vec![scripted(steps)]);
+        let mut config = guarded(router(""), vec![scripted(steps)]);
         config.tracer = tracer.clone();
         config.tools = tools(vec![echo()]);
         config.limits.max_turns = max_turns;
@@ -699,7 +700,7 @@ async fn another_model_gets_the_same_prompts_and_both_are_named() {
     rig.run("first").await;
     rig.run("second").await;
     let provider = scripted(vec![Step::Say("different")]);
-    let mut config = Config::new(router(""), vec![provider.clone()]);
+    let mut config = guarded(router(""), vec![provider.clone()]);
     config.tools = tools(vec![echo()]);
     let (traces, trajectory) = (recorder.traces(), recorder.trajectory());
     let nobody = mpsc::channel(1).0;
@@ -748,7 +749,7 @@ async fn a_rerun_needs_a_record_and_a_beginning() {
             &recorder.traces(),
             &recorder.trajectory(),
             config,
-            Config::new(router(""), vec![provider.clone()]),
+            guarded(router(""), vec![provider.clone()]),
             "acme/small".parse().unwrap(),
             CancellationToken::new(),
             nobody,
@@ -798,7 +799,7 @@ async fn a_fork_goes_on_from_the_chosen_step_and_says_where_it_comes_from() {
     );
 
     let provider = scripted(vec![Step::Say("right turn")]);
-    let mut config = Config::new(router(""), vec![provider.clone()]);
+    let mut config = guarded(router(""), vec![provider.clone()]);
     config.tools = tools(vec![echo()]);
     let origin = trajectory.origin(Mode::Fork).unwrap();
     config.tracer = Tracer::for_replay(&recorder.config, origin).unwrap();
@@ -870,7 +871,7 @@ async fn a_replay_keeps_the_highest_data_class_of_the_session() {
     let mut first = None;
     for class in [DataClass::Public, DataClass::Proprietary] {
         let tracer = Tracer::new(&recorder.config, None).unwrap();
-        let mut config = Config::new(router(GUARDED), vec![scripted(vec![])]);
+        let mut config = guarded(router(GUARDED), vec![scripted(vec![])]);
         config.tracer = tracer.clone();
         config.data_class = Some(class);
         let log = if path.exists() {
@@ -887,7 +888,7 @@ async fn a_replay_keeps_the_highest_data_class_of_the_session() {
     let trajectory = traces.trajectory(session, Some(early)).unwrap();
 
     let provider = scripted(vec![]);
-    let config = Config::new(router(GUARDED), vec![provider.clone()]);
+    let config = guarded(router(GUARDED), vec![provider.clone()]);
     assert_eq!(config.data_class, None);
     let nobody = mpsc::channel(1).0;
     let small = "acme/small".parse().unwrap();
@@ -911,7 +912,7 @@ async fn a_replay_keeps_the_highest_data_class_of_the_session() {
     let fork_path = recorder.dir.path().join("fork.jsonl");
     let log = fork(&traces, &trajectory, &fork_path, None).unwrap();
     let provider = scripted(vec![]);
-    let mut config = Config::new(router(GUARDED), vec![provider.clone()]);
+    let mut config = guarded(router(GUARDED), vec![provider.clone()]);
     config.role = None;
     let mut agent = Agent::with_session(config, log, mpsc::channel(1).0).unwrap();
     let options = RunOptions {
@@ -965,7 +966,7 @@ async fn a_branch_after_a_summary_repeats() {
         let mut provider = scripted(vec![]);
         Arc::get_mut(&mut provider).unwrap().usage.input = 90_000;
         let tracer = Tracer::new(&recorder.config, None).unwrap();
-        let mut config = Config::new(router(""), vec![provider]);
+        let mut config = guarded(router(""), vec![provider]);
         config.tracer = tracer.clone();
         config.compactor = Some(Arc::new(Summarizer::new(&config)));
         let log = match point {

@@ -5,13 +5,17 @@ use harness_ai::{
     Assembler, BoxFuture, Catalogue, Completion, Content, Event, Interrupted, Message,
     ModelDescriptor, ModelId, Opaque, Provider, ProviderError, Request, Role, StopReason, Usage,
 };
-use harness_core::{Agent, AgentEvent, Config, EventKind, Handle, Outcome, RunOptions};
-use harness_ext::{Tool, ToolContext, ToolFault, ToolOutput};
+use harness_core::{Agent, AgentEvent, Config, EventKind, Handle, Outcome, RunOptions, Safety};
+use harness_ext::{Command, Ended, Tool, ToolContext, ToolFault, ToolOutput};
 use harness_route::{Policy, Router};
+use harness_sandbox::{AuditLog, Sandbox, SandboxError, Tier};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -311,7 +315,7 @@ pub fn rig_with(
     change: impl FnOnce(&mut Config),
 ) -> Rig {
     let provider = scripted(steps);
-    let mut config = Config::new(router(policy), vec![provider.clone()]);
+    let mut config = guarded(router(policy), vec![provider.clone()]);
     config.tools = tools
         .into_iter()
         .map(|tool| Arc::new(tool) as Arc<dyn Tool>)
@@ -417,5 +421,152 @@ pub fn signature(model: &ModelId) -> Opaque {
         issuer: model.clone(),
         data: "c2ln".into(),
         encrypted: false,
+    }
+}
+
+/// A configuration whose tools may run. [`Config::new`] on its own refuses every call.
+pub fn guarded(router: Arc<Router>, providers: Vec<Arc<dyn Provider>>) -> Config {
+    let mut config = Config::new(router, providers);
+    let (sandbox, audit) = (Pretend::working(), Notes::default());
+    config.safety = Some(Safety::new(Arc::new(sandbox), Arc::new(audit)));
+    config
+}
+
+enum Behaviour {
+    Works,
+    Broken(&'static str),
+    /// Passes the check, but cannot run anything.
+    FailsLater(&'static str),
+    /// Fails the first check only.
+    Recovers(AtomicBool),
+    /// Never answers.
+    Stuck,
+}
+
+/// A sandbox that only pretends to run programs. `sleep` never ends by itself.
+pub struct Pretend {
+    behaviour: Behaviour,
+    programs: Log,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Pretend {
+    fn new(behaviour: Behaviour) -> Self {
+        Self {
+            behaviour,
+            programs: Log::default(),
+            stopped: Arc::default(),
+        }
+    }
+
+    pub fn working() -> Self {
+        Self::new(Behaviour::Works)
+    }
+
+    pub fn broken(reason: &'static str) -> Self {
+        Self::new(Behaviour::Broken(reason))
+    }
+
+    pub fn failing_later(reason: &'static str) -> Self {
+        Self::new(Behaviour::FailsLater(reason))
+    }
+
+    pub fn recovering() -> Self {
+        Self::new(Behaviour::Recovers(AtomicBool::new(false)))
+    }
+
+    pub fn stuck() -> Self {
+        Self::new(Behaviour::Stuck)
+    }
+
+    /// What it was asked to run.
+    pub fn programs(&self) -> Vec<String> {
+        self.programs.entries()
+    }
+
+    /// Whether a program was stopped before it ended.
+    pub fn was_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// Notes that the future that holds it was dropped.
+struct Dropped(Arc<AtomicBool>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn unavailable(reason: &str) -> SandboxError {
+    let (tier, reason) = (Tier::Process, reason.into());
+    SandboxError::Unavailable { tier, reason }
+}
+
+impl Sandbox for Pretend {
+    fn tier(&self) -> Tier {
+        Tier::Process
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>> {
+        Box::pin(async {
+            match self.behaviour {
+                Behaviour::Works | Behaviour::FailsLater(_) => Ok(()),
+                Behaviour::Broken(reason) => Err(unavailable(reason)),
+                Behaviour::Recovers(ref before) if !before.swap(true, Ordering::SeqCst) => {
+                    Err(unavailable("not yet"))
+                }
+                Behaviour::Recovers(_) => Ok(()),
+                Behaviour::Stuck => std::future::pending().await,
+            }
+        })
+    }
+
+    fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, SandboxError>> {
+        Box::pin(async move {
+            let is_sleep = command.program == "sleep";
+            self.programs.add(command.program);
+            if let Behaviour::FailsLater(reason) = self.behaviour {
+                return Err(unavailable(reason));
+            }
+            if is_sleep {
+                let _dropped = Dropped(self.stopped.clone());
+                std::future::pending::<()>().await;
+            }
+            Ok(Ended::default())
+        })
+    }
+}
+
+/// An audit log in memory.
+#[derive(Default)]
+pub struct Notes {
+    entries: Mutex<Vec<(String, Value)>>,
+    is_full: bool,
+}
+
+impl Notes {
+    /// One that nothing can be added to.
+    pub fn full() -> Self {
+        Self {
+            is_full: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn entries(&self) -> Vec<(String, Value)> {
+        self.entries.lock().unwrap().clone()
+    }
+}
+
+impl AuditLog for Notes {
+    fn write(&self, _: &str, action: &str, detail: &Value) -> Result<(), String> {
+        if self.is_full {
+            return Err("the disk is full".into());
+        }
+        let entry = (action.into(), detail.clone());
+        self.entries.lock().unwrap().push(entry);
+        Ok(())
     }
 }

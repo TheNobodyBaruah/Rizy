@@ -126,6 +126,7 @@ fn write_fixture(folder: &Path) {
         ToolEnd {
             output: "1",
             written: &made,
+            sandbox_tier: None,
             ..ToolEnd::default()
         },
     );

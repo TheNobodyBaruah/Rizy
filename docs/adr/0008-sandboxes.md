@@ -1,0 +1,86 @@
+# 8. Sandboxes
+
+Date: 2026-12-23
+
+## Status
+
+Accepted for the process sandbox (FR-6.1, FR-6.3, FR-6.5). Safe paths, project trust, the network
+gate and virtual machines follow in phase 4. Builds on [0001](0001-layering.md) and
+[0005](0005-agent-core.md).
+
+## Context
+
+Programs that a model writes or picks must not read keys, see the whole disk or reach the network.
+A sandbox that quietly gives up is worse than none, because people rely on it.
+
+## Decision
+
+**The core decides whether a call runs, not the tool.** Before each call it checks that the sandbox
+starts, and writes the call to the audit log. If either fails, the tool is not started, whether it
+needs the sandbox or not. An agent without a sandbox can call no tool at all.
+
+**A tool cannot hide a failure.** Tools start programs only through `ToolContext::run`. The core
+remembers if a program did not run, and the call then fails whatever the tool returns. After a call
+has ended, its context starts nothing more. This binds tools that use the context; a built-in tool
+is code of Rizy and could start a process directly, so that must be caught in review.
+
+**The recorded tier is the one that was used:** `process` if a program was started, `in_process` if
+the tool is only code of Rizy. When a call starts, the audit log names the tier that is available to
+it. It names programs, but not their arguments, which can hold what a user pasted.
+
+**`harness-ext` and `harness-sandbox` do not know each other.** Both use `Command` from
+`harness-types`. The core connects them.
+
+**Bubblewrap must say itself that the program ran.** An exit code cannot tell a sandbox that failed
+from a program that failed. Bubblewrap reports the program's end through a file that the program
+cannot reach. Without that report, the result is "the sandbox
+cannot start", or, if the sandbox was killed, that nobody knows what the program did.
+
+**A program sees a list of things, not the disk minus a list.** That is `/usr`, a few harmless files
+from `/etc`, its own `/tmp`, and what it was granted. Inside a granted folder, credentials, `.env`
+files, git hooks, sockets and Rizy's own settings are hidden, and `.git` cannot be changed. Folders
+such as `/proc`, `/run`, `/tmp` and `~/.ssh` cannot be granted, and neither can the home folder as a
+whole, because it holds the settings of programs that run outside, such as `.bashrc`.
+
+**Windows drives cannot be granted.** Files are hidden by name, and on `/mnt/c` one file has several:
+`.ENV` and `ENV~1` can both open `.env`. Only file systems that are known to have exact names are
+allowed. A project that is to be worked on must be on the Linux disk.
+
+**Its environment starts empty.** A command with a known kind of key in its variables,
+arguments or input is refused.
+
+**System calls are filtered.** Only local sockets can be opened. The network namespace alone is not
+enough: under WSL we could open `AF_VSOCK`, which reaches Windows, and could start Windows programs
+from a plain bubblewrap sandbox. The filter is written by hand, about twenty instructions, for x86-64
+and 64-bit ARM. On other processors nothing runs.
+
+**Two ways to limit memory.** With systemd, cgroups limit all processes of a program together.
+Elsewhere each process is limited, as is their number.
+Systemd is told not to replace `$` expressions in arguments, not to log the arguments, and not to stop
+the sandbox when one process runs out of memory. By default it does all three. Both ways are limits, so changing from one to
+the other is not a fallback to running unprotected.
+
+**Every program has a time limit,** two minutes if the caller sets none. When it is over, or when the
+call is cancelled, the whole sandbox is stopped.
+
+## Consequences
+
+- **Not contained:** an attack on the kernel. This sandbox is for work that is trusted not to try
+  that. Untrusted work needs a virtual machine.
+- Without cgroups, many processes together can use far more memory than the limit for one. Nothing
+  records which of the two ways was used.
+- Without cgroups, the limit is on address space. Programs that reserve much more than they use, such
+  as Node, may then fail.
+- Private files are looked for by name, six folders deep, and not in `target` or `node_modules`. One
+  with an unusual name or place is visible if its folder is granted. A link to one is not followed.
+- A folder that `core.hooksPath` names is only protected if it is called `.husky`.
+- A program with write access can create a git repository with hooks, or move the folder around a
+  nested one and put another in its place. In general, what a program wrote into a project is not to
+  be trusted when it is later built or run outside.
+- Between checking a folder and showing it to the program, someone else could swap it for a link.
+  Part 2 of phase 4 deals with that, for the file tools as well.
+- A Linux file system can be set to ignore case for single folders. That is not noticed.
+- Each tool call costs one start of an empty sandbox.
+- The tests need bubblewrap and fail without it. Five are marked as ignored, because they need cgroups
+  or Windows, which the hooks or CI do not have. With `RIZY_TEST_CGROUPS=1` the others use cgroups too.
+  Run them that way after every change to the sandbox: the hooks once missed a serious mistake there. They must be run by hand.

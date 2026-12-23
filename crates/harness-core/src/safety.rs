@@ -1,0 +1,265 @@
+//! Deciding whether a tool call may run, and connecting tools to the sandbox (FR-6.1).
+
+use crate::{CancellationToken, batch::Call};
+use harness_ext::{BoxFuture, Command, Ended, NotRun, RunCommand, ToolOutput};
+use harness_sandbox::{AuditLog, Sandbox};
+use harness_store::Database;
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+use tokio::time::timeout;
+
+/// How long a sandbox may take to show that it works.
+const CHECK_LIMIT: Duration = Duration::from_secs(30);
+
+/// Where a tool ran that is part of this program and started no other.
+const IN_PROCESS: &str = "in_process";
+
+/// What an agent needs before any of its tools may run.
+#[derive(Clone)]
+pub struct Safety {
+    sandbox: Arc<dyn Sandbox>,
+    audit: Arc<dyn AuditLog>,
+}
+
+impl Safety {
+    /// Runs commands in `sandbox` and writes every call to `audit`.
+    pub fn new(sandbox: Arc<dyn Sandbox>, audit: Arc<dyn AuditLog>) -> Self {
+        Self { sandbox, audit }
+    }
+}
+
+/// The audit log in the database.
+#[derive(Clone, Debug)]
+pub struct StoredAudit(pub Arc<Database>);
+
+impl AuditLog for StoredAudit {
+    fn write(&self, actor: &str, action: &str, detail: &Value) -> Result<(), String> {
+        let written = self.0.audit(actor, action, detail);
+        written.map_err(|error| error.to_string())
+    }
+}
+
+/// Says why a recorded call was refused, if the next one with this identifier was.
+pub type Refusals = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Decides whether tool calls run.
+pub enum Gate {
+    /// None do, because there is no sandbox.
+    Closed,
+    /// Those that the sandbox is ready for.
+    Open {
+        safety: Safety,
+        /// Who asks, for the audit log.
+        actor: String,
+    },
+    /// The tools do nothing but repeat a recording.
+    Replay(Refusals),
+}
+
+/// Why a call does not run.
+pub enum Refused {
+    /// The run was cancelled in the meantime.
+    Cancelled,
+    /// It would not be safe.
+    Unsafe {
+        /// For the model.
+        reason: String,
+        /// Set if the whole run has to end.
+        fault: Option<String>,
+    },
+}
+
+impl Refused {
+    fn because(reason: &str) -> Self {
+        Self::Unsafe {
+            reason: format!("the tool was not run: {reason}"),
+            fault: None,
+        }
+    }
+}
+
+impl Gate {
+    pub fn new(safety: Option<Safety>, actor: String) -> Self {
+        match safety {
+            Some(safety) => Self::Open { safety, actor },
+            None => Self::Closed,
+        }
+    }
+
+    /// Checks the sandbox and writes the call to the audit log. Nothing of the call may happen
+    /// before this returns a guard.
+    pub async fn admit(
+        &self,
+        call: &Call,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Guard>, Refused> {
+        let (safety, actor) = match self {
+            Self::Closed => return Err(Refused::because("no sandbox is set up")),
+            Self::Replay(refusals) => {
+                return match refusals(&call.id) {
+                    Some(reason) => Err(Refused::Unsafe {
+                        reason,
+                        fault: None,
+                    }),
+                    None => Ok(Arc::new(Guard::replaying(cancel))),
+                };
+            }
+            Self::Open { safety, actor } => (safety, actor),
+        };
+        let checked = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Refused::Cancelled),
+            checked = timeout(CHECK_LIMIT, safety.sandbox.check()) => checked,
+        };
+        let problem = match checked {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(_) => Some("the sandbox did not answer".into()),
+        };
+        let audited = Audited {
+            safety: safety.clone(),
+            actor: actor.clone(),
+            tool: call.name.clone(),
+            call_id: call.id.clone(),
+        };
+        let tier = safety.sandbox.tier().as_str();
+        if let Some(problem) = problem {
+            // It does not run either way, so a full disk changes nothing here.
+            let _ = audited.write("tool_refused", tier, &json!({ "reason": problem }));
+            return Err(Refused::because(&problem));
+        }
+        if let Err(error) = audited.write("tool_started", tier, &json!({})) {
+            return Err(Refused::Unsafe {
+                reason: format!("the tool was not run: {error}"),
+                fault: Some(error),
+            });
+        }
+        Ok(Arc::new(Guard {
+            audited: Some(audited),
+            cancel: cancel.child_token(),
+            seen: Mutex::default(),
+        }))
+    }
+}
+
+/// A call as the audit log knows it.
+struct Audited {
+    safety: Safety,
+    actor: String,
+    tool: String,
+    call_id: String,
+}
+
+impl Audited {
+    fn write(&self, action: &str, tier: &str, more: &Value) -> Result<(), String> {
+        let mut detail = json!({
+            "tool": self.tool,
+            "call_id": self.call_id,
+            "sandbox_tier": tier,
+        });
+        if let (Some(detail), Some(more)) = (detail.as_object_mut(), more.as_object()) {
+            detail.extend(more.clone());
+        }
+        let written = self.safety.audit.write(&self.actor, action, &detail);
+        written.map_err(|error| format!("the audit log cannot be written: {error}"))
+    }
+}
+
+/// Watches over one call. All its commands go through here.
+pub struct Guard {
+    /// Absent while a recording is repeated.
+    audited: Option<Audited>,
+    /// Cancelled with the run, and when the call ends.
+    cancel: CancellationToken,
+    seen: Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// Whether the call has used the sandbox.
+    used: bool,
+    /// The first reason why a command did not run.
+    failed: Option<String>,
+}
+
+impl Guard {
+    fn replaying(cancel: &CancellationToken) -> Self {
+        Self {
+            audited: None,
+            cancel: cancel.child_token(),
+            seen: Mutex::default(),
+        }
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn failed(&self, reason: String) -> NotRun {
+        self.seen().failed.get_or_insert_with(|| reason.clone());
+        NotRun(reason)
+    }
+
+    async fn command(&self, command: Command) -> Result<Ended, NotRun> {
+        let Some(audited) = &self.audited else {
+            return Err(self.failed("nothing runs while a recording is repeated".into()));
+        };
+        let over = || NotRun("the call is over".into());
+        if self.cancel.is_cancelled() {
+            return Err(over());
+        }
+        let sandbox = &audited.safety.sandbox;
+        // The program only: arguments can hold what the user pasted.
+        let program = json!({ "program": command.program });
+        audited
+            .write("command", sandbox.tier().as_str(), &program)
+            .map_err(|error| self.failed(error))?;
+        self.seen().used = true;
+        tokio::select! {
+            biased;
+            // Dropping the other future stops the command.
+            () = self.cancel.cancelled() => Err(over()),
+            ended = sandbox.run(command) => ended.map_err(|error| self.failed(error.to_string())),
+        }
+    }
+
+    /// Ends the call. Returns what really became of it, whatever the tool says, and where it ran.
+    pub fn close(
+        &self,
+        output: ToolOutput,
+        fault: &mut Option<String>,
+    ) -> (ToolOutput, Option<&'static str>) {
+        // A task that the tool left behind can start nothing more.
+        self.cancel.cancel();
+        let Some(audited) = &self.audited else {
+            return (output, None);
+        };
+        let (used, failed) = {
+            let seen = self.seen();
+            (seen.used, seen.failed.clone())
+        };
+        let tier = match used {
+            true => audited.safety.sandbox.tier().as_str(),
+            false => IN_PROCESS,
+        };
+        let output = match failed {
+            Some(reason) => ToolOutput::error(format!("a command failed in its sandbox: {reason}")),
+            None => output,
+        };
+        let ending = json!({ "failed": output.is_error });
+        if let Err(error) = audited.write("tool_finished", tier, &ending) {
+            fault.get_or_insert_with(|| error.clone());
+            return (ToolOutput::error(error), Some(tier));
+        }
+        (output, Some(tier))
+    }
+}
+
+impl RunCommand for Guard {
+    fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, NotRun>> {
+        Box::pin(self.command(command))
+    }
+}
