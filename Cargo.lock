@@ -1794,6 +1794,13 @@ version = "0.1.0"
 dependencies = [
  "harness-layering",
  "harness-types",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

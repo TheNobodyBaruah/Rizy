@@ -80,7 +80,7 @@ async fn earlier_messages_and_tools_never_change_between_requests() {
 async fn a_slow_consumer_holds_the_model_back() {
     let calls = (0..50).map(|i| ("echo", n(i))).collect();
     let provider = scripted(vec![Step::Calls(calls)]);
-    let mut config = harness_core::Config::new(router(""), vec![provider.clone()]);
+    let mut config = guarded(router(""), vec![provider.clone()]);
     config.tools = vec![Arc::new(echo())];
     let (send, mut events) = tokio::sync::mpsc::channel(4);
     let mut agent = harness_core::Agent::new(config, send).unwrap();
@@ -338,7 +338,7 @@ async fn a_broken_connection_to_a_tool_ends_the_run_with_a_valid_history() {
 #[test]
 fn unusable_tools_are_rejected_at_setup() {
     let build = |tools: Vec<Arc<dyn harness_ext::Tool>>| {
-        let mut config = harness_core::Config::new(router(""), vec![]);
+        let mut config = guarded(router(""), vec![]);
         config.tools = tools;
         harness_core::Agent::new(config, tokio::sync::mpsc::channel(1).0).err()
     };

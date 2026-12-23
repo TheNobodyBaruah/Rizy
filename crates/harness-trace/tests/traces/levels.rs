@@ -165,6 +165,7 @@ fn artefacts_are_recorded_only_at_the_highest_level() {
         tracer.tool_started(0, "echo");
         let end = harness_trace::ToolEnd {
             written: &[hash],
+            sandbox_tier: None,
             ..Default::default()
         };
         tracer.tool_finished(0, end);

@@ -73,7 +73,7 @@ fn working(steps: Vec<Step>, change: impl FnOnce(&mut Config)) -> (Rig, Arc<Scri
         output: 100,
         ..Usage::default()
     };
-    let mut config = Config::new(router(""), vec![provider.clone()]);
+    let mut config = guarded(router(""), vec![provider.clone()]);
     let reads = Fake {
         reads: Some("paper.txt"),
         ..fake("read", |_, _| async { Ok(ToolOutput::text("text")) })
@@ -222,7 +222,7 @@ async fn a_shortened_conversation_is_still_short_after_a_restart() {
         };
         let (rig, provider) = working(steps, |_| {});
         drop(rig);
-        let mut config = Config::new(router(""), vec![provider.clone()]);
+        let mut config = guarded(router(""), vec![provider.clone()]);
         config.compactor = Some(Arc::new(Summarizer::new(&config)));
         (
             Agent::with_session(config, log.unwrap(), mpsc::channel(1000).0).unwrap(),
@@ -293,12 +293,12 @@ async fn a_measurement_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let sizes = Arc::new(Sizes::default());
-    let config = Config::new(router(""), vec![scripted(vec![])]);
+    let config = guarded(router(""), vec![scripted(vec![])]);
     let log = SessionLog::create(&path).unwrap();
     let mut agent = Agent::with_session(config, log, mpsc::channel(1000).0).unwrap();
     agent.run(Some("go".into()), Default::default()).await;
     drop(agent);
-    let mut config = Config::new(router(""), vec![scripted(vec![])]);
+    let mut config = guarded(router(""), vec![scripted(vec![])]);
     config.compactor = Some(sizes.clone());
     let log = SessionLog::open(&path).unwrap();
     let mut agent = Agent::with_session(config, log, mpsc::channel(1000).0).unwrap();

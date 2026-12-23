@@ -1,0 +1,449 @@
+//! The process sandbox, which uses bubblewrap (FR-6.3, FR-6.5).
+
+use crate::{
+    BoxFuture, Command, Credentials, Ended, Sandbox, SandboxError, Tier, grants, syscalls,
+};
+use harness_types::secrets;
+use rustix::{
+    fs::{MemfdFlags, memfd_create},
+    io::{FdFlags, fcntl_setfd},
+};
+use serde_json::Value;
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::{self, Seek, Write},
+    os::{
+        fd::{AsRawFd, BorrowedFd, RawFd},
+        unix::{ffi::OsStrExt, fs::FileExt, process::ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    pin::pin,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command as Process},
+    sync::OnceCell,
+    time::{Instant, timeout, timeout_at},
+};
+
+/// How long an empty sandbox may take.
+const CHECK_LIMIT: Duration = Duration::from_secs(20);
+
+/// The home folder that a program sees.
+const SANDBOX_HOME: &str = "/tmp";
+
+/// How long to wait for the last output of a program that was stopped.
+const LAST_WORDS: Duration = Duration::from_secs(2);
+
+/// What services need to know to be reached, for `systemd-run` only.
+const SYSTEMD_ENV: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+
+/// Bounds on each program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// How long a program may take whose caller did not say.
+    pub timeout: Duration,
+    /// Bytes of memory: for all processes together with cgroups, or else for each of them.
+    pub memory: u64,
+    /// Processes and threads at the same time.
+    pub processes: u32,
+    /// Bytes kept of its output, and as many of its errors. The rest is dropped.
+    pub output: usize,
+    /// Bytes in its own `/tmp`.
+    pub scratch: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(120),
+            memory: 2 << 30,
+            processes: 256,
+            output: 4 << 20,
+            scratch: 256 << 20,
+        }
+    }
+}
+
+/// Keeps programs apart with the means of the operating system: they see the system's programs,
+/// the files they were granted and nothing else. For work that is trusted not to attack the
+/// kernel.
+#[derive(Debug)]
+pub struct ProcessSandbox {
+    /// Bubblewrap. It is not looked up in `PATH`, which others can change.
+    pub program: PathBuf,
+    /// Bounds on each program.
+    pub limits: Limits,
+    /// Whether memory is limited with cgroups. If absent, that is found out on first use.
+    pub cgroups: Option<bool>,
+    /// What programs may see of the user's credentials. Nothing, unless the user says so.
+    pub credentials: Credentials,
+    home: PathBuf,
+    found: OnceCell<bool>,
+}
+
+impl ProcessSandbox {
+    /// A sandbox that hides the credentials in the user's `home` folder, even from programs that
+    /// may see that folder.
+    #[must_use]
+    pub fn new(home: &Path) -> Self {
+        Self {
+            program: "/usr/bin/bwrap".into(),
+            limits: Limits::default(),
+            cgroups: None,
+            credentials: Credentials::default(),
+            home: home.into(),
+            found: OnceCell::new(),
+        }
+    }
+
+    /// Whether the memory limit holds for all processes of a program together. Otherwise it holds
+    /// for each of them, and the number of processes is limited.
+    pub async fn uses_cgroups(&self) -> bool {
+        let look = || async {
+            let mut trial = self.systemd();
+            trial.arg("/usr/bin/true").stdin(Stdio::null());
+            trial.stdout(Stdio::null()).stderr(Stdio::null());
+            let ended = timeout(CHECK_LIMIT, trial.status()).await;
+            ended.is_ok_and(|status| status.is_ok_and(|status| status.success()))
+        };
+        match self.cgroups {
+            Some(known) => known,
+            None => *self.found.get_or_init(look).await,
+        }
+    }
+
+    /// Runs what follows with limits on all of it together.
+    fn systemd(&self) -> Process {
+        let mut process = Process::new("/usr/bin/systemd-run");
+        process.args(["--user", "--scope", "--quiet", "--collect"]);
+        // Otherwise it replaces `$` expressions in the program's arguments. Versions that do not
+        // know this fail, and then cgroups are not used.
+        process.arg("--expand-environment=no");
+        // Otherwise the arguments become the description, which ends up in the system's log.
+        process.arg("--description=Rizy sandbox");
+        for limit in [
+            format!("MemoryMax={}", self.limits.memory),
+            "MemorySwapMax=0".into(),
+            // Otherwise systemd stops bubblewrap too, before it can say what happened.
+            "OOMPolicy=continue".into(),
+            // Bubblewrap takes a few of its own.
+            format!("TasksMax={}", u64::from(self.limits.processes) + 8),
+        ] {
+            process.arg("--property").arg(limit);
+        }
+        process.arg("--").env_clear().kill_on_drop(true);
+        let known = SYSTEMD_ENV.iter();
+        process.envs(known.filter_map(|name| Some((name, env::var_os(name)?))));
+        process
+    }
+
+    fn unavailable(reason: impl Into<String>) -> SandboxError {
+        SandboxError::Unavailable {
+            tier: Tier::Process,
+            reason: reason.into(),
+        }
+    }
+
+    async fn start(&self, command: &Command) -> Result<Running, SandboxError> {
+        let refused = |reason| SandboxError::Refused { reason };
+        for (name, value) in &command.env {
+            if secrets::find(value).is_some() {
+                return Err(refused(format!("{name} holds a real credential")));
+            }
+        }
+        let mut rest = command.args.iter().map(|argument| argument.as_bytes());
+        let is_real = |bytes: &[u8]| secrets::find(&String::from_utf8_lossy(bytes)).is_some();
+        if rest.any(is_real) || is_real(&command.stdin) {
+            return Err(refused(
+                "its arguments or input hold a real credential".into(),
+            ));
+        }
+        let (asked, home) = (command.clone(), self.home.clone());
+        // This looks through folders, which can take a moment.
+        let granted = tokio::task::spawn_blocking(move || grants::options(&asked, &home)).await;
+        let granted = granted.map_err(|error| Self::unavailable(error.to_string()))?;
+        let mut granted = granted.map_err(refused)?;
+        let shown = self
+            .credentials
+            .options(&self.home, Path::new(SANDBOX_HOME));
+        granted.extend(shown.map_err(refused)?);
+        let options = self.options(command, granted);
+        let filter = syscalls::filter();
+        let filter =
+            filter.ok_or_else(|| Self::unavailable("this kind of processor is not supported"))?;
+        let files = Files::new(&options, &filter);
+        let files = files.map_err(|error| Self::unavailable(error.to_string()))?;
+
+        let cgroups = self.uses_cgroups().await;
+        let mut process = if cgroups {
+            let mut process = self.systemd();
+            process.arg(&self.program);
+            process
+        } else {
+            let mut process = Process::new(&self.program);
+            process.env_clear().kill_on_drop(true);
+            process
+        };
+        for (option, file) in files.named() {
+            process.arg(option).arg(file.as_raw_fd().to_string());
+        }
+        process.args(["--", "/usr/bin/prlimit", "--core=0"]);
+        process.arg(format!("--nproc={}", self.limits.processes));
+        if !cgroups {
+            process.arg(format!("--as={}", self.limits.memory));
+        }
+        process.arg("--").arg(&command.program).args(&command.args);
+        process.stdin(Stdio::piped()).stdout(Stdio::piped());
+        process.stderr(Stdio::piped());
+        let shared: [RawFd; 3] = files.named().map(|(_, file)| file.as_raw_fd());
+        let share = move || {
+            for number in shared {
+                // SAFETY: `files` keeps these open until after the process was started.
+                let file = unsafe { BorrowedFd::borrow_raw(number) };
+                fcntl_setfd(file, FdFlags::empty())?;
+            }
+            Ok(())
+        };
+        // SAFETY: between fork and exec, `share` makes only system calls and allocates nothing.
+        unsafe { process.pre_exec(share) };
+        let child = process.spawn().map_err(|error| {
+            let program = self.program.display();
+            Self::unavailable(format!("{program} cannot be started: {error}"))
+        })?;
+        Ok(Running { child, files })
+    }
+
+    /// What the sandbox is made of, in the order in which it is put together.
+    fn options(&self, command: &Command, granted: Vec<OsString>) -> Vec<OsString> {
+        let mut options = Vec::<OsString>::new();
+        let mut add = |parts: &[&str]| options.extend(parts.iter().map(OsString::from));
+        add(&["--unshare-all", "--unshare-user", "--disable-userns"]);
+        add(&["--die-with-parent", "--new-session", "--cap-drop", "ALL"]);
+        add(&["--hostname", "sandbox", "--clearenv"]);
+        let standard = [
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            ("HOME", SANDBOX_HOME),
+            ("TMPDIR", "/tmp"),
+            ("LANG", "C.UTF-8"),
+        ];
+        for (name, value) in standard {
+            add(&["--setenv", name, value]);
+        }
+        for (name, value) in &command.env {
+            add(&["--setenv", name, value]);
+        }
+        add(&["--ro-bind", "/usr", "/usr"]);
+        for place in ["/bin", "/sbin", "/lib", "/lib32", "/lib64"] {
+            match fs::read_link(place) {
+                Ok(target) => add(&["--symlink", &target.to_string_lossy(), place]),
+                Err(_) => add(&["--ro-bind-try", place, place]),
+            }
+        }
+        // What programs need to start and to know the time, and public certificates.
+        for place in [
+            "/etc/alternatives",
+            "/etc/ld.so.cache",
+            "/etc/localtime",
+            "/etc/ssl/certs",
+        ] {
+            add(&["--ro-bind-try", place, place]);
+        }
+        let scratch = self.limits.scratch.to_string();
+        add(&["--proc", "/proc", "--dev", "/dev"]);
+        add(&["--size", &scratch, "--tmpfs", "/tmp"]);
+        options.extend(granted);
+        options.extend(["--remount-ro", "/"].map(OsString::from));
+        options
+    }
+
+    async fn execute(&self, command: Command, limit: Duration) -> Result<Ended, SandboxError> {
+        let deadline = Instant::now() + limit;
+        let Running { mut child, files } = self.start(&command).await?;
+        let (stdin, stdout, stderr) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let mut ended = Ended::default();
+        let (mut more_out, mut more_err) = (false, false);
+        let status = {
+            let feed = async {
+                if let Some(mut stdin) = stdin {
+                    // A program need not read its input.
+                    let _ = stdin.write_all(&command.stdin).await;
+                }
+            };
+            let keep = self.limits.output;
+            let mut talk = pin!(async {
+                tokio::join!(
+                    feed,
+                    read(stdout, keep, &mut ended.stdout, &mut more_out),
+                    read(stderr, keep, &mut ended.stderr, &mut more_err),
+                )
+            });
+            let mut is_silent = false;
+            let finish = async {
+                talk.as_mut().await;
+                is_silent = true;
+                child.wait().await
+            };
+            match timeout_at(deadline, finish).await {
+                Ok(status) => Some(status),
+                Err(_) => {
+                    // Bubblewrap takes the whole sandbox with it, down to the last process.
+                    let _ = child.kill().await;
+                    if !is_silent {
+                        let _ = timeout(LAST_WORDS, talk).await;
+                    }
+                    None
+                }
+            }
+        };
+        ended.truncated = more_out || more_err;
+        for text in [&mut ended.stdout, &mut ended.stderr] {
+            self.credentials.redact(text);
+        }
+        let report = files.report();
+        match (&status, report.code) {
+            (Some(Ok(_)), Some(code)) => ended.code = code,
+            // Its first process existed, though nobody can say how far it got.
+            (None, _) if report.has_child => (ended.code, ended.timed_out) = (137, true),
+            (Some(Ok(status)), None) if report.has_child && status.signal().is_some() => {
+                return Err(SandboxError::Lost {
+                    tier: Tier::Process,
+                    reason: status.to_string(),
+                });
+            }
+            _ => {
+                let said = String::from_utf8_lossy(&ended.stderr);
+                let said = said.trim();
+                let reason = match (&status, said) {
+                    (None, "") => "bubblewrap did not answer in time",
+                    (Some(_), "") => "bubblewrap ended without saying why",
+                    (_, said) => said,
+                };
+                return Err(Self::unavailable(reason));
+            }
+        }
+        Ok(ended)
+    }
+}
+
+impl Sandbox for ProcessSandbox {
+    fn tier(&self) -> Tier {
+        Tier::Process
+    }
+
+    fn credentials(&self) -> Vec<String> {
+        self.credentials.names()
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>> {
+        Box::pin(async {
+            let ended = self.execute(Command::new("true"), CHECK_LIMIT).await?;
+            if ended.code == 0 {
+                Ok(())
+            } else {
+                let said = String::from_utf8_lossy(&ended.stderr);
+                let reason = format!("a trial ended with {}: {}", ended.code, said.trim());
+                Err(Self::unavailable(reason))
+            }
+        })
+    }
+
+    fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, SandboxError>> {
+        let limit = command.timeout.unwrap_or(self.limits.timeout);
+        Box::pin(self.execute(command, limit))
+    }
+}
+
+struct Running {
+    /// Bubblewrap. Dropping it kills it, and the sandbox with it.
+    child: Child,
+    files: Files,
+}
+
+/// Files in memory through which bubblewrap is told what to do, and tells what it did.
+struct Files {
+    /// Not on the command line, where every user of the machine could read it.
+    options: File,
+    filter: File,
+    status: File,
+}
+
+/// What bubblewrap said about itself.
+#[derive(Default)]
+struct Report {
+    has_child: bool,
+    /// Present only if the sandbox was complete and the program started and ended.
+    code: Option<i32>,
+}
+
+impl Files {
+    fn new(options: &[OsString], filter: &[u8]) -> io::Result<Self> {
+        let file = |content: &[u8]| -> io::Result<File> {
+            let mut file = File::from(memfd_create("sandbox", MemfdFlags::CLOEXEC)?);
+            file.write_all(content)?;
+            file.rewind()?;
+            Ok(file)
+        };
+        let mut joined = Vec::new();
+        for option in options {
+            let option: &OsStr = option;
+            if option.as_bytes().contains(&0) {
+                return Err(io::Error::other("a path or variable contains a zero byte"));
+            }
+            joined.extend(option.as_bytes());
+            joined.push(0);
+        }
+        Ok(Self {
+            options: file(&joined)?,
+            filter: file(filter)?,
+            status: file(b"")?,
+        })
+    }
+
+    fn named(&self) -> [(&'static str, &File); 3] {
+        [
+            ("--args", &self.options),
+            ("--seccomp", &self.filter),
+            ("--json-status-fd", &self.status),
+        ]
+    }
+
+    /// Reads one JSON object per line. The program cannot write here: bubblewrap closes the file
+    /// before it starts it.
+    fn report(&self) -> Report {
+        let mut text = vec![0; 4096];
+        let length = self.status.read_at(&mut text, 0).unwrap_or(0);
+        let mut report = Report::default();
+        for line in text[..length].split(|byte| *byte == b'\n') {
+            let Ok(line) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            report.has_child |= line.get("child-pid").is_some();
+            if let Some(code) = line.get("exit-code").and_then(Value::as_i64) {
+                report.code = i32::try_from(code).ok();
+            }
+        }
+        report
+    }
+}
+
+/// Reads everything, so that the program never waits, but keeps only the beginning.
+async fn read(
+    from: Option<impl AsyncRead + Unpin>,
+    keep: usize,
+    into: &mut Vec<u8>,
+    has_more: &mut bool,
+) {
+    let Some(mut from) = from else { return };
+    let mut buffer = vec![0; 8192];
+    while let Ok(length @ 1..) = from.read(&mut buffer).await {
+        let room = keep.saturating_sub(into.len()).min(length);
+        into.extend(&buffer[..room]);
+        *has_more |= room < length;
+    }
+}

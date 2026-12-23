@@ -240,6 +240,13 @@ async fn play(
     // Nobody listens, which does not hold the agent up.
     let mut agent = Agent::new(built, mpsc::channel(1).0)?;
     agent.seed(before, measured);
+    let refused = Arc::clone(&results);
+    agent.replay_tools(Box::new(move |call| {
+        let mut results = lock(&refused);
+        let next = results.get_mut(call)?;
+        next.pop_front_if(|(ran, _)| !*ran)
+            .map(|(_, output)| output.text)
+    }));
     let handle = player.handle.get_or_init(|| agent.handle());
     for (index, run) in runs(steps).iter().enumerate() {
         let (Some(first), Some(last)) = (run.first(), run.last()) else {
@@ -302,7 +309,8 @@ fn replies(traces: &Traces, steps: &[Step]) -> Result<VecDeque<Reply>, ReplayErr
         for ((id, text), tool) in outputs.zip(&step.tools) {
             let mut output = ToolOutput::text(text.unwrap_or_default());
             (output.is_error, output.finishes) = (tool.exit != Exit::Ok, tool.finishes);
-            results.entry(id).or_default().push_back(output);
+            let ran = tool.exit != Exit::NotRun;
+            results.entry(id).or_default().push_back((ran, output));
         }
         // What starts a new run waits until this one has ended.
         let next = mains.next().filter(|next| next.turn > 1);
@@ -333,8 +341,8 @@ fn call_id(content: &Content) -> Option<String> {
     }
 }
 
-/// Recorded results by the identifier of their call, which can repeat.
-type Results = HashMap<String, VecDeque<ToolOutput>>;
+/// Recorded results by the identifier of their call, which can repeat, and whether the tool ran.
+type Results = HashMap<String, VecDeque<(bool, ToolOutput)>>;
 
 struct Reply {
     answer: Result<Completion, ProviderError>,
@@ -459,6 +467,7 @@ impl Tool for Recorded {
         let mut results = lock(&self.results);
         let next = results.get_mut(context.call_id());
         let next = next.and_then(VecDeque::pop_front);
+        let next = next.map(|(_, output)| output);
         let next = next.unwrap_or_else(|| ToolOutput::error("no result was recorded"));
         Box::pin(async { Ok(next) })
     }

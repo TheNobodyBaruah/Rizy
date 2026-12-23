@@ -4,10 +4,11 @@ use crate::{
     Archive, CancellationToken, EventKind, Files, Handle, SetupError,
     archive::{Asked, record},
     event::Emitter,
+    safety::{Gate, Guard, Refused},
     session::Record,
 };
 use harness_ai::{Content, ToolSpec};
-use harness_ext::{Progress, Tool, ToolContext, ToolFault, ToolOutput};
+use harness_ext::{Progress, RunCommand, Tool, ToolContext, ToolFault, ToolOutput};
 use harness_trace::{ContentHash, ToolEnd, Tracer};
 use jsonschema::Validator;
 use serde_json::Value;
@@ -25,6 +26,8 @@ use tokio::{
 /// The agent's tools, with their schemas ready for checking.
 pub struct Toolbox {
     archive: Option<Archive>,
+    /// Decides whether a call may run at all.
+    pub gate: Gate,
     entries: Vec<Entry>,
     /// In the order they were configured, which stays the same for the whole conversation.
     pub specs: Vec<ToolSpec>,
@@ -55,7 +58,11 @@ pub struct Batch {
 }
 
 impl Toolbox {
-    pub fn new(tools: Vec<Arc<dyn Tool>>, archive: Option<Archive>) -> Result<Self, SetupError> {
+    pub fn new(
+        tools: Vec<Arc<dyn Tool>>,
+        archive: Option<Archive>,
+        gate: Gate,
+    ) -> Result<Self, SetupError> {
         let (mut entries, mut specs) = (Vec::<Entry>::new(), Vec::new());
         for tool in tools {
             let name = tool.name().to_owned();
@@ -83,6 +90,7 @@ impl Toolbox {
         }
         Ok(Self {
             archive,
+            gate,
             entries,
             specs,
         })
@@ -164,10 +172,25 @@ impl Toolbox {
                     let mut earlier = jobs[..position].iter();
                     earlier.any(|other| outputs[other.index].is_none() && job.conflicts(other))
                 };
-                if job.started || cancel.is_cancelled() || blocked() {
+                let is_done = outputs[job.index].is_some();
+                if is_done || job.guard.is_some() || cancel.is_cancelled() || blocked() {
                     continue;
                 }
-                let call = &calls[job.index];
+                let index = job.index;
+                let call = &calls[index];
+                let guard = match self.gate.admit(call, cancel).await {
+                    Ok(guard) => guard,
+                    Err(Refused::Cancelled) => continue,
+                    Err(Refused::Unsafe { reason, fault }) => {
+                        if let Some(fault) = fault {
+                            done.fault.get_or_insert(fault);
+                        }
+                        let output = ToolOutput::error(reason);
+                        done.finish(&mut outputs, index, call, output, Used::default(), out)
+                            .await;
+                        continue;
+                    }
+                };
                 // Stored before it starts, so that after a crash "never started" is certain.
                 if !done.store(|| Record::Started { call: job.index }) {
                     break;
@@ -175,8 +198,8 @@ impl Toolbox {
                 tracer.tool_started(job.index, &call.name);
                 let (call_id, name) = (call.id.clone(), call.name.clone());
                 out.emit(EventKind::ToolStarted { call_id, name }).await;
-                running.start(job, call, cancel.child_token(), progress.clone());
-                jobs[position].started = true;
+                running.start(job, call, cancel, &guard, progress.clone());
+                jobs[position].guard = Some(guard);
             }
             if running.tasks.is_empty() {
                 break; // cancelled before the rest could start
@@ -203,6 +226,7 @@ impl Toolbox {
                     let (index, output) = running.ended(ended, &calls, &mut done.fault);
                     if let Some(output) = output {
                         let job = jobs.iter().find(|job| job.index == index);
+                        let (output, tier) = close(job, output, &mut done.fault);
                         let version = job.map_or("", |job| job.tool.version());
                         let tool = (calls[index].name.as_str(), version);
                         let mut read = Vec::new();
@@ -214,7 +238,7 @@ impl Toolbox {
                             record(self.archive.as_ref(), tool, asked, output);
                         let files = job.filter(|_| !output.is_error).map(Job::files);
                         let files = files.unwrap_or_default();
-                        let used = Used { files, read, written };
+                        let used = Used { files, read, written, tier };
                         done.finish(&mut outputs, index, &calls[index], output, used, out).await;
                     }
                 }
@@ -222,14 +246,19 @@ impl Toolbox {
         }
         for (index, call) in calls.iter().enumerate() {
             if outputs[index].is_none() {
-                let started = jobs.iter().any(|job| job.index == index && job.started);
+                let job = jobs.iter().find(|job| job.index == index);
+                let started = job.is_some_and(|job| job.guard.is_some());
                 let text = if started {
                     "the run was cancelled before this tool finished; its effects are unknown"
                 } else {
                     "the run was cancelled before this tool started"
                 };
-                let output = ToolOutput::error(text);
-                done.finish(&mut outputs, index, call, output, Used::default(), out)
+                let (output, tier) = close(job, ToolOutput::error(text), &mut done.fault);
+                let used = Used {
+                    tier,
+                    ..Used::default()
+                };
+                done.finish(&mut outputs, index, call, output, used, out)
                     .await;
             }
         }
@@ -249,6 +278,18 @@ impl Toolbox {
     }
 }
 
+/// Lets the guard have the last word on a call, if it was ever let through.
+fn close(
+    job: Option<&Job>,
+    output: ToolOutput,
+    fault: &mut Option<String>,
+) -> (ToolOutput, Option<&'static str>) {
+    match job.and_then(|job| job.guard.as_ref()) {
+        Some(guard) => guard.close(output, fault),
+        None => (output, None),
+    }
+}
+
 /// A call that passed its checks.
 struct Job {
     index: usize,
@@ -256,7 +297,8 @@ struct Job {
     exclusive: bool,
     resources: Vec<String>,
     reads: Vec<String>,
-    started: bool,
+    /// Present once it has started.
+    guard: Option<Arc<Guard>>,
 }
 
 impl Job {
@@ -267,7 +309,7 @@ impl Job {
             resources: tool.resources(&call.arguments),
             reads: tool.reads(&call.arguments),
             tool: Arc::clone(tool),
-            started: false,
+            guard: None,
         }
     }
 
@@ -305,10 +347,12 @@ impl Running {
         &mut self,
         job: &Job,
         call: &Call,
-        cancel: CancellationToken,
+        cancel: &CancellationToken,
+        guard: &Arc<Guard>,
         progress: mpsc::Sender<Progress>,
     ) {
-        let context = ToolContext::new(call.id.clone(), cancel, progress);
+        let runner = Arc::clone(guard) as Arc<dyn RunCommand>;
+        let context = ToolContext::new(call.id.clone(), cancel.child_token(), progress, runner);
         let (tool, arguments) = (Arc::clone(&job.tool), call.arguments.clone());
         let task = self
             .tasks
@@ -365,6 +409,8 @@ struct Used {
     read: Vec<ContentHash>,
     /// Provenance records.
     written: Vec<ContentHash>,
+    /// Where it ran.
+    tier: Option<&'static str>,
 }
 
 /// Collects what comes out of a batch, storing it on the way.
@@ -403,6 +449,7 @@ impl Done<'_> {
             finishes: output.finishes,
             read: &used.read,
             written: &used.written,
+            sandbox_tier: used.tier,
         };
         self.tracer.tool_finished(index, end);
         let files = used.files;

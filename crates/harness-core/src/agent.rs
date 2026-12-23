@@ -1,12 +1,13 @@
 use crate::{
     AgentEvent, Archive, CancellationToken, Compactor, ContextView, EventKind, Files, Handle,
-    Hooks, Identity, Ledger, Moment, NoHooks, Outcome, QueueMode, SessionLog, Spend, TurnDecision,
-    TurnReport,
+    Hooks, Identity, Ledger, Moment, NoHooks, Outcome, QueueMode, Safety, SessionLog, Spend,
+    TurnDecision, TurnReport,
     archive::Asked,
     batch::{Call, Toolbox},
     event::Emitter,
     recording::{ending, name, unrecorded},
     request::{Answer, Client, Job, estimate_all, tokens},
+    safety::{Gate, Refusals},
     session::{Record, Replay, Setup, without_reasoning},
 };
 use harness_ai::{Completion, Content, Message, Provider, Role, StopReason};
@@ -29,6 +30,8 @@ pub struct Config {
     pub providers: Vec<Arc<dyn Provider>>,
     /// What the model can call.
     pub tools: Vec<Arc<dyn Tool>>,
+    /// What keeps the tools from doing harm. Without it, every tool call fails.
+    pub safety: Option<Safety>,
     /// System prompt.
     pub system: Option<String>,
     /// The kind of work; the policy's fallback stage if absent.
@@ -64,6 +67,7 @@ impl Config {
             router,
             providers,
             tools: Vec::new(),
+            safety: None,
             system: None,
             stage: None,
             role: None,
@@ -182,7 +186,11 @@ impl Agent {
             depth,
         });
         Ok(Self {
-            tools: Toolbox::new(std::mem::take(&mut config.tools), config.archive.take())?,
+            tools: Toolbox::new(
+                std::mem::take(&mut config.tools),
+                config.archive.take(),
+                Gate::new(config.safety.take(), format!("agent {agent}")),
+            )?,
             client: Client::new(&config),
             config,
             events,
@@ -657,6 +665,12 @@ impl Agent {
         self.history.clone_from(&messages);
         self.context = messages;
         self.measured = measured;
+    }
+
+    /// Lets the tools through without a sandbox, except for the calls in `refusals`. Only for tools
+    /// that return what was recorded and do nothing.
+    pub(crate) fn replay_tools(&mut self, refusals: Refusals) {
+        self.tools.gate = Gate::Replay(refusals);
     }
 
     /// Sets the limit for the runs to come.
