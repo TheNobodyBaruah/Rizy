@@ -4,8 +4,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(target_os = "linux")]
 
-use harness_sandbox::{Command, Credentials, Ended, ProcessSandbox, Sandbox};
-use std::{fs, net::TcpListener, path::Path, time::Duration};
+mod common;
+
+use common::{KEY, VARIABLE, World};
+use harness_sandbox::{Command, Credentials, Ended, Network, ProcessSandbox, Recorder, Sandbox};
+use std::{fs, net::TcpListener, path::Path, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -22,12 +25,17 @@ fn script(program: &str, script: &str) -> Command {
     command
 }
 
+/// For programs that cannot reach the internet.
+fn silent() -> Recorder {
+    Arc::new(|request| panic!("{request:?} was made without a way out"))
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
 async fn run(sandbox: &ProcessSandbox, command: Command) -> Ended {
-    let ended = sandbox.run(command).await;
+    let ended = sandbox.run(command, silent()).await;
     ended.expect("this test needs a working bubblewrap")
 }
 
@@ -481,7 +489,7 @@ async fn the_time_limit_applies_when_the_caller_sets_none() {
 async fn dropping_a_command_stops_it_with_its_children() {
     let folder = tempfile::tempdir().unwrap();
     let sandbox = sandbox(Path::new("/nonexistent"));
-    let command = sandbox.run(stubborn(folder.path()));
+    let command = sandbox.run(stubborn(folder.path()), silent());
     let dropped = timeout(Duration::from_secs(1), command).await;
     assert!(dropped.is_err(), "{dropped:?}");
     assert_silent(&folder).await;
@@ -509,7 +517,7 @@ for _ in range(4):
 time.sleep(2)
 "
         );
-        let ended = sandbox.run(script("python3", &take)).await;
+        let ended = sandbox.run(script("python3", &take), silent()).await;
         ended.map_or(0, |ended| text(&ended.stdout).lines().count())
     };
     assert_eq!(survivors(5).await, 4, "a little memory is allowed");
@@ -524,7 +532,7 @@ async fn running_out_of_memory_is_reported_every_time() {
     sandbox.cgroups = Some(true);
     sandbox.limits.memory = 64 << 20;
     for attempt in 0..15 {
-        let ended = sandbox.run(script("python3", "x = bytearray(300 << 20)"));
+        let ended = sandbox.run(script("python3", "x = bytearray(300 << 20)"), silent());
         let ended = ended.await.map(|ended| ended.code);
         assert_eq!(ended, Ok(137), "attempt {attempt}");
     }
@@ -566,4 +574,125 @@ async fn windows_programs_cannot_be_started() {
     let ended = run(&sandbox(home.path()), command).await;
     assert!(!text(&ended.stdout).contains("Windows"), "{ended:?}");
     assert_ne!(ended.code, 0);
+}
+
+fn with_way_out(world: &Arc<World>, home: &Path) -> ProcessSandbox {
+    let mut sandbox = sandbox(home);
+    let helper = Path::new(env!("CARGO_BIN_EXE_rizy-way-out"));
+    sandbox.network = world.network().with_helper(helper);
+    sandbox
+}
+
+/// The whole way: a real program, the helper, the gate and a host.
+#[tokio::test]
+async fn a_program_reaches_only_allowed_hosts_and_never_sees_a_key() {
+    let (world, home) = (World::new().await, tempfile::tempdir().unwrap());
+    let sandbox = with_way_out(&world, home.path());
+    let look = script(
+        "bash",
+        "env; cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'; ls /proc/self/fd | wc -l",
+    );
+    let ended = sandbox.run(look, world.recorder()).await.unwrap();
+    let seen = text(&ended.stdout);
+    assert!(!seen.contains(KEY), "{seen}");
+    assert!(
+        seen.contains(&format!("{VARIABLE}=rizy-placeholder-")),
+        "{seen}"
+    );
+    assert!(seen.ends_with("\n4\n"), "something was left open: {seen}");
+
+    let ask = format!(
+        "curl -sS -H \"Authorization: Bearer ${VARIABLE}\" https://api.example.com/
+         curl -sS https://evil.example.com/ || echo blocked
+         curl -sS --noproxy '*' https://open.example.com/ || echo blocked
+         curl -sS https://api.example.com/echo"
+    );
+    let ended = sandbox.run(script("bash", &ask), world.recorder()).await;
+    let ended = ended.unwrap();
+    let said = text(&ended.stdout);
+    let stars = "*".repeat(KEY.len());
+    let expected = format!("helloblocked\nblocked\ngot {stars} and harness");
+    assert_eq!(said, expected, "{ended:?}");
+    let received = world.received();
+    assert_eq!(received.len(), 2, "{received:?}");
+    assert!(
+        received[0].contains(&format!("Bearer {KEY}\r\n")),
+        "{received:?}"
+    );
+
+    // Python checks certificates more strictly.
+    let ask = "import urllib.request as u; print(u.urlopen('https://open.example.com/').read())";
+    let ended = sandbox.run(script("python3", ask), world.recorder()).await;
+    let ended = ended.unwrap();
+    assert_eq!(text(&ended.stdout), "b'hello'\n", "{ended:?}");
+}
+
+#[tokio::test]
+async fn the_way_out_changes_nothing_else() {
+    let (world, home) = (World::new().await, tempfile::tempdir().unwrap());
+    let sandbox = with_way_out(&world, home.path());
+    sandbox.check().await.unwrap();
+    // Exit codes, input and signals are the program's own.
+    let mut command = script("bash", "cat; exit 3");
+    command.stdin = b"input".to_vec();
+    let ended = sandbox.run(command, silent()).await.unwrap();
+    assert_eq!((ended.code, &*ended.stdout), (3, &b"input"[..]));
+    let killed = sandbox.run(script("bash", "kill -9 $$"), silent()).await;
+    assert_eq!(killed.unwrap().code, 137);
+    // A service outside listens, but `127.0.0.1` is another one in there.
+    let outside = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = outside.local_addr().unwrap().port();
+    let reach = format!(
+        "
+import socket
+for family, address in [(2, ('127.0.0.1', {port})), (2, ('1.1.1.1', 443)), (10, ('::1', 1)), (40, (2, 1))]:
+    try:
+        opened = socket.socket(family)
+    except PermissionError:
+        print('forbidden')
+        continue
+    try:
+        opened.connect(address)
+        print('connected')
+    except OSError:
+        print('no answer')
+"
+    );
+    let ended = sandbox.run(script("python3", &reach), silent()).await;
+    let ended = ended.unwrap();
+    assert_eq!(
+        text(&ended.stdout),
+        "no answer\nno answer\nforbidden\nforbidden\n",
+        "{ended:?}"
+    );
+}
+
+/// Then only the helper would have run, and its exit code would look like the program's.
+#[tokio::test]
+async fn without_its_way_out_a_program_does_not_run() {
+    let (world, home) = (World::new().await, tempfile::tempdir().unwrap());
+    let mut sandbox = with_way_out(&world, home.path());
+    for helper in ["/usr/bin/true", "/usr/bin/echo", "/nonexistent"] {
+        sandbox.network = world.network().with_helper(Path::new(helper));
+        let ended = sandbox.run(Command::new("true"), silent()).await;
+        assert!(ended.is_err(), "{helper}: {ended:?}");
+        assert!(sandbox.check().await.is_err(), "{helper}");
+    }
+    sandbox.network = world.network();
+    assert!(sandbox.run(Command::new("true"), silent()).await.is_err());
+}
+
+/// The other tests bring their own internet. This one checks the real addresses and authorities.
+#[tokio::test]
+#[ignore = "needs the internet, which the hooks do not have"]
+async fn the_real_internet_can_be_reached() {
+    let home = tempfile::tempdir().unwrap();
+    let mut sandbox = sandbox(home.path());
+    let network = Network::load("[sandbox.network]\nhosts = [\"example.com\"]\n", "").unwrap();
+    sandbox.network = network.with_helper(Path::new(env!("CARGO_BIN_EXE_rizy-way-out")));
+    let ask = "curl -sS -o /dev/null -w '%{http_code}\n' https://example.com/
+               curl -sS https://example.org/ || echo blocked";
+    let ended = sandbox.run(script("bash", ask), Arc::new(|_| Ok(()))).await;
+    let ended = ended.unwrap();
+    assert_eq!(text(&ended.stdout), "200\nblocked\n", "{ended:?}");
 }

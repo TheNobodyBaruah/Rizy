@@ -4,8 +4,8 @@ Date: 2026-12-23
 
 ## Status
 
-Accepted for the process sandbox (FR-6.1, FR-6.3, FR-6.5), safe paths (FR-6.2) and project trust
-(FR-6.7). The network gate and virtual machines follow in phase 4. Builds on [0001](0001-layering.md) and
+Accepted for the process sandbox (FR-6.1, FR-6.3, FR-6.5), safe paths (FR-6.2), the network gate
+(FR-6.6) and project trust (FR-6.7). Virtual machines follow in phase 4. Builds on [0001](0001-layering.md) and
 [0005](0005-agent-core.md).
 
 ## Context
@@ -81,6 +81,28 @@ Consent covers the content of the files at that moment, and each file is compare
 read. Code also needs an explicit flag each time, and a project's `providers.toml` is never used.
 Anything unknown counts as code. Rizy's own folder is not a project, even in the home folder.
 
+**The network is closed unless the user lists hosts.** Then the sandbox still has no network but its
+own `127.0.0.1`. A helper, `rizy-way-out`, starts first in the sandbox, listens there, hands the
+listening socket to Rizy and becomes the real program. So each gate serves exactly one sandbox, and
+exit codes stay the program's own. If the helper does not report, only the helper ran, and the result
+is "the sandbox cannot start".
+
+**The gate checks every request, not only the tunnel.** The host must be in the list and be the same
+in the tunnel and in the request, because many hosts share a server. Rizy looks up the address, refuses
+any that is not on the public internet, such as the metadata service of a cloud, and connects to the
+address that it checked. It does not follow redirects.
+
+**Keys are swapped in at the gate.** The program gets a random placeholder, new for each run. The key
+is put in only at its own hosts, and is removed from answers. See entries 11 and 12 in
+`docs/prd-changes.md`.
+
+**Each request is in the audit log before it is sent:** method, host and names of keys, but not the
+path, which can hold secrets. If that fails, nothing is sent and the call fails. After 10,000 requests
+of one program, no more are sent or recorded.
+
+**The audit log is a chain of Ed25519 signatures.** Each covers its entry and the signature before
+it. The first one also covers all entries from before the log was signed.
+
 **Every program has a time limit,** two minutes if the caller sets none. When it is over, or when the
 call is cancelled, the whole sandbox is stopped.
 
@@ -105,11 +127,20 @@ call is cancelled, the whole sandbox is stopped.
   they only refuse places that are off limits for everyone. A tool must not put a path from the
   model there unchecked.
 - A second name (hard link) for a private file is not recognised.
+- **An allowed host can receive everything the program can read.** The gate limits where data goes,
+  not what is sent. List only hosts you would trust with the project.
+- A program can also do with a key whatever the key allows at its host, though it never sees it.
+- If a listed key is not set, or `rizy-way-out` is missing, every tool call is refused, also those that
+  need no network.
+- A host can repeat a key in another form, such as encoded or reversed. That is not recognised.
+- An allowed name whose address is private, such as a server in the office, cannot be reached.
+- `rizy-way-out` has to be shipped with Rizy. As a release is one program, `rizy` itself can take that
+  part when the interfaces come in phase 7.
 - Bubblewrap must be 0.10 or newer. An older one stops with an error, and no tool runs.
 - No command loads a project's prompts or code yet. The flag for code comes with FR-8.
 - A Linux file system can be set to ignore case for single folders. That is not noticed.
-- No command reads the setting for credentials yet. That comes with the interfaces in phase 7.
+- No command reads the settings for credentials and the network yet. That comes with the interfaces in phase 7.
 - Each tool call costs one start of an empty sandbox.
-- The tests need bubblewrap and fail without it. Five are marked as ignored, because they need cgroups
-  or Windows, which the hooks or CI do not have. With `RIZY_TEST_CGROUPS=1` the others use cgroups too.
+- The tests need bubblewrap and fail without it. Six are marked as ignored, because they need cgroups,
+  Windows or the internet, which the hooks or CI do not have. With `RIZY_TEST_CGROUPS=1` the others use cgroups too.
   Run them that way after every change to the sandbox: the hooks once missed a serious mistake there. They must be run by hand.

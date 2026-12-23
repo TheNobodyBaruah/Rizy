@@ -4,7 +4,7 @@ use crate::{CancellationToken, batch::Call};
 use harness_ext::{
     BoxFuture, Command, Ended, NoAccess, NotRun, ReachFiles, RunCommand, ToolOutput,
 };
-use harness_sandbox::{AuditLog, FenceError, Folder, Sandbox};
+use harness_sandbox::{AuditLog, FenceError, Folder, Outbound, Recorder, Sandbox};
 use harness_store::Database;
 use serde_json::{Value, json};
 use std::{
@@ -155,7 +155,7 @@ impl Gate {
             });
         }
         Ok(Arc::new(Guard {
-            audited: Some(audited),
+            audited: Some(Arc::new(audited)),
             cancel: cancel.child_token(),
             seen: Mutex::default(),
         }))
@@ -185,10 +185,28 @@ impl Audited {
     }
 }
 
+impl Audited {
+    /// Writes down what a program asks of the internet, before it is sent.
+    fn request(&self, request: &Outbound) -> Result<(), String> {
+        let mut detail = json!({ "method": request.method, "host": request.host });
+        let action = match &request.refused {
+            Some(reason) => {
+                detail["reason"] = json!(reason);
+                "request_refused"
+            }
+            None => {
+                detail["secrets"] = json!(request.secrets);
+                "request"
+            }
+        };
+        self.write(action, self.safety.sandbox.tier().as_str(), &detail)
+    }
+}
+
 /// Watches over one call. All its commands go through here.
 pub struct Guard {
     /// Absent while a recording is repeated.
-    audited: Option<Audited>,
+    audited: Option<Arc<Audited>>,
     /// Cancelled with the run, and when the call ends.
     cancel: CancellationToken,
     seen: Mutex<Seen>,
@@ -233,17 +251,34 @@ impl Guard {
         let program = json!({
             "program": command.program,
             "credentials": sandbox.credentials(),
+            "hosts": sandbox.hosts(),
         });
         audited
             .write("command", sandbox.tier().as_str(), &program)
             .map_err(|error| self.failed(error))?;
         self.seen().used = true;
-        tokio::select! {
+        // The program hears of a request that could not be written down, but might not say so.
+        let unwritten = Arc::new(Mutex::new(None));
+        let record: Recorder = {
+            let (audited, unwritten) = (Arc::clone(audited), Arc::clone(&unwritten));
+            Arc::new(move |request| {
+                audited.request(request).inspect_err(|error| {
+                    let mut unwritten = unwritten.lock().unwrap_or_else(PoisonError::into_inner);
+                    unwritten.get_or_insert_with(|| error.clone());
+                })
+            })
+        };
+        let ended = tokio::select! {
             biased;
             // Dropping the other future stops the command.
-            () = self.cancel.cancelled() => Err(over()),
-            ended = sandbox.run(command) => ended.map_err(|error| self.failed(error.to_string())),
+            () = self.cancel.cancelled() => return Err(over()),
+            ended = sandbox.run(command, record) => ended,
+        };
+        let unwritten = unwritten.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(error) = &*unwritten {
+            return Err(self.failed(error.clone()));
         }
+        ended.map_err(|error| self.failed(error.to_string()))
     }
 
     /// Does something with a file, unless the call is over.

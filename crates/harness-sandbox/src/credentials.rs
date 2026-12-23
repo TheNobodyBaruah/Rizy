@@ -43,10 +43,50 @@ struct File {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Section {
-    credentials: Option<bool>,
+pub(crate) struct Section {
+    pub(crate) credentials: Option<bool>,
     credential_files: Option<Vec<String>>,
-    credential_variables: Option<Vec<String>>,
+    pub(crate) credential_variables: Option<Vec<String>>,
+    pub(crate) network: Option<NetworkSection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NetworkSection {
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub secret: Vec<SecretSection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SecretSection {
+    pub variable: String,
+    pub hosts: Vec<String>,
+}
+
+/// Reads the user's section, and rejects a project's settings that try the same.
+pub(crate) fn sections(user: &str, project: &str) -> Result<Section, CredentialsError> {
+    let read = |text: &str| {
+        let file = toml::from_str::<File>(text);
+        file.map(|file| file.sandbox)
+            .map_err(|error| CredentialsError::Invalid(error.to_string()))
+    };
+    let (user, project) = (read(user)?, read(project)?);
+    for (name, is_set) in [
+        ("credentials", project.credentials.is_some()),
+        ("credential_files", project.credential_files.is_some()),
+        (
+            "credential_variables",
+            project.credential_variables.is_some(),
+        ),
+        ("network", project.network.is_some()),
+    ] {
+        if is_set {
+            return Err(CredentialsError::NotForProjects(name));
+        }
+    }
+    Ok(user)
 }
 
 impl Credentials {
@@ -56,24 +96,7 @@ impl Credentials {
     /// # Errors
     /// Returns [`CredentialsError`] if the settings are invalid or a project goes too far.
     pub fn load(user: &str, project: &str) -> Result<Self, CredentialsError> {
-        let read = |text: &str| {
-            let file = toml::from_str::<File>(text);
-            file.map(|file| file.sandbox)
-                .map_err(|error| CredentialsError::Invalid(error.to_string()))
-        };
-        let (user, project) = (read(user)?, read(project)?);
-        for (name, is_set) in [
-            ("credentials", project.credentials.is_some()),
-            ("credential_files", project.credential_files.is_some()),
-            (
-                "credential_variables",
-                project.credential_variables.is_some(),
-            ),
-        ] {
-            if is_set {
-                return Err(CredentialsError::NotForProjects(name));
-            }
-        }
+        let user = sections(user, project)?;
         if user.credentials != Some(true) {
             return Ok(Self::default());
         }
@@ -122,20 +145,24 @@ impl Credentials {
     pub(crate) fn redact(&self, text: &mut Vec<u8>) {
         for name in &self.variables {
             let value = env::var_os(name).unwrap_or_default();
-            let value = value.as_encoded_bytes();
-            if value.len() < SHORTEST {
-                continue;
-            }
-            let mut from = 0;
-            while let Some(at) = text[from..]
-                .windows(value.len())
-                .position(|part| part == value)
-            {
-                let at = from + at;
-                text.splice(at..at + value.len(), REDACTED.bytes());
-                from = at + REDACTED.len();
-            }
+            remove(text, value.as_encoded_bytes());
         }
+    }
+}
+
+/// Removes every occurrence of `value` from `text`.
+pub(crate) fn remove(text: &mut Vec<u8>, value: &[u8]) {
+    if value.len() < SHORTEST {
+        return;
+    }
+    let mut from = 0;
+    while let Some(at) = text[from..]
+        .windows(value.len())
+        .position(|part| part == value)
+    {
+        let at = from + at;
+        text.splice(at..at + value.len(), REDACTED.bytes());
+        from = at + REDACTED.len();
     }
 }
 
@@ -143,7 +170,7 @@ fn shown(file: &Path) -> String {
     format!("~/{}", file.display())
 }
 
-fn is_credential(name: &str) -> bool {
+pub(crate) fn is_credential(name: &str) -> bool {
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
     !name.is_empty()
         && name.chars().all(is_name)

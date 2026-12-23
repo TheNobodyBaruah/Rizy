@@ -1,6 +1,6 @@
 use harness_types::{Command, Ended};
 use serde_json::Value;
-use std::{fmt, fs::File, pin::Pin};
+use std::{fmt, fs::File, pin::Pin, sync::Arc};
 
 /// A boxed future, so [`Sandbox`] can be used as a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -62,6 +62,23 @@ pub enum SandboxError {
     },
 }
 
+/// A request that a sandboxed program made, for the audit log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outbound {
+    /// Such as `GET`.
+    pub method: String,
+    /// Where to. The program chose this text if the request was refused.
+    pub host: String,
+    /// Names of the keys that are sent along.
+    pub secrets: Vec<String>,
+    /// Why it was not sent, if so.
+    pub refused: Option<String>,
+}
+
+/// Writes a request to the audit log. It is called before the request is sent, and if it fails,
+/// nothing is sent.
+pub type Recorder = Arc<dyn Fn(&Outbound) -> Result<(), String> + Send + Sync>;
+
 /// One way to keep a program apart from the machine.
 ///
 /// An implementation must never run the program in any other way than the one its tier names.
@@ -72,6 +89,11 @@ pub trait Sandbox: Send + Sync {
     /// Starts and ends an empty sandbox, to find out whether that works right now.
     fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>>;
 
+    /// The hosts that programs can reach, for the audit log.
+    fn hosts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Names of the credentials that the user lets programs see, for the audit log.
     fn credentials(&self) -> Vec<String> {
         Vec::new()
@@ -79,7 +101,8 @@ pub trait Sandbox: Send + Sync {
 
     /// Runs a program and waits for it. A program that fails is not an error. Dropping the future
     /// stops the program and everything it started.
-    fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, SandboxError>>;
+    fn run(&self, command: Command, record: Recorder)
+    -> BoxFuture<'_, Result<Ended, SandboxError>>;
 }
 
 /// Where security decisions are written down. What cannot be written down must not happen.

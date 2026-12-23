@@ -1,4 +1,4 @@
-use crate::{StoreError, error::io_error, session::create_folder};
+use crate::{StoreError, audit::Signer, error::io_error, session::create_folder};
 use harness_types::Id;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::Value;
@@ -10,13 +10,18 @@ use std::{
 };
 
 /// Each version adds one script. Released scripts never change.
-const VERSIONS: [&str; 2] = [include_str!("schema.sql"), include_str!("trace_index.sql")];
+const VERSIONS: [&str; 3] = [
+    include_str!("schema.sql"),
+    include_str!("trace_index.sql"),
+    include_str!("audit_signature.sql"),
+];
 
 /// Live state that several processes of the user share: jobs, the audit log and the candidate
 /// ledger. Only the harness opens it; tools in sandboxes ask the harness.
 #[derive(Debug)]
 pub struct Database {
     connection: Mutex<Connection>,
+    pub(crate) signer: Signer,
 }
 
 /// One line of the audit log.
@@ -93,9 +98,11 @@ impl Database {
         if !missing.is_empty() {
             setup.pragma_update(None, "user_version", VERSIONS.len())?;
         }
+        let signer = Signer::open(path, &setup)?;
         setup.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),
+            signer,
         })
     }
 
@@ -112,18 +119,6 @@ impl Database {
         } else {
             Err(StoreError::Table(found))
         }
-    }
-
-    /// Adds a line to the audit log, which nothing can change afterwards.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] if it could not be written.
-    pub fn audit(&self, actor: &str, action: &str, detail: &Value) -> Result<(), StoreError> {
-        self.lock().execute(
-            "INSERT INTO audit (at_ms, actor, action, detail) VALUES (?, ?, ?, ?)",
-            params![now(), actor, action, detail.to_string()],
-        )?;
-        Ok(())
     }
 
     /// The audit log, oldest first.
