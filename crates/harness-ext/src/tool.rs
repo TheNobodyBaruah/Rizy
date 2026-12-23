@@ -1,7 +1,7 @@
-use crate::{Command, Ended, NotRun, RunCommand};
+use crate::{Command, Ended, NoAccess, NotRun, ReachFiles, RunCommand};
 use harness_types::ContentHash;
 use serde_json::Value;
-use std::{fmt, pin::Pin, sync::Arc};
+use std::{fmt, fs::File, pin::Pin, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -139,6 +139,7 @@ pub struct ToolContext {
     cancel: CancellationToken,
     progress: mpsc::Sender<Progress>,
     runner: Arc<dyn RunCommand>,
+    files: Arc<dyn ReachFiles>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -157,12 +158,14 @@ impl ToolContext {
         cancel: CancellationToken,
         progress: mpsc::Sender<Progress>,
         runner: Arc<dyn RunCommand>,
+        files: Arc<dyn ReachFiles>,
     ) -> Self {
         Self {
             call_id,
             cancel,
             progress,
             runner,
+            files,
         }
     }
 
@@ -190,6 +193,23 @@ impl ToolContext {
     /// makes of it.
     pub async fn run(&self, command: Command) -> Result<Ended, NotRun> {
         self.runner.run(command).await
+    }
+
+    /// Opens a file in the agent's folder for reading. The path comes from the model, so tools must
+    /// not open it in any other way.
+    ///
+    /// # Errors
+    /// Returns [`NoAccess`] if the path is off limits or the file cannot be opened.
+    pub fn open_file(&self, path: &str) -> Result<File, NoAccess> {
+        self.files.open(path)
+    }
+
+    /// Creates a file in the agent's folder or replaces all of its content, in one step.
+    ///
+    /// # Errors
+    /// Returns [`NoAccess`] if the path is off limits or the file cannot be written.
+    pub fn replace_file(&self, path: &str, content: &[u8]) -> Result<(), NoAccess> {
+        self.files.replace(path, content)
     }
 
     /// Waits until the call should stop.

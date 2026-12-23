@@ -1,12 +1,19 @@
 //! Turning the files a program may touch into what its sandbox shows (FR-6.3).
 
+use crate::Credentials;
 use harness_types::Command;
-use rustix::fs::statfs;
+use rustix::{
+    fs::{CWD, Mode, OFlags, ResolveFlags, fstatfs, openat2, statfs},
+    io::Errno,
+};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+        unix::fs::{FileTypeExt, MetadataExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -58,35 +65,61 @@ const DEPTH: usize = 6;
 /// Folders that are large and hold only what tools made.
 const GENERATED: &[&str] = &["target", "node_modules"];
 
-/// The options that make a program's files appear in its sandbox.
-pub fn options(command: &Command, home: &Path) -> Result<Vec<OsString>, String> {
+/// What bubblewrap has to show, and the files it shows. They were opened when they were checked, so
+/// that nothing can take their place afterwards.
+#[derive(Debug, Default)]
+pub struct Shown {
+    pub options: Vec<OsString>,
+    pub open: Vec<OwnedFd>,
+}
+
+impl Shown {
+    fn add(&mut self, parts: &[&OsStr]) {
+        self.options.extend(parts.iter().map(OsString::from));
+    }
+
+    fn bind(&mut self, file: OwnedFd, writable: bool, place: &Path) {
+        let option = if writable {
+            "--bind-fd"
+        } else {
+            "--ro-bind-fd"
+        };
+        let number = file.as_raw_fd().to_string();
+        self.add(&[option.as_ref(), number.as_ref(), place.as_ref()]);
+        self.open.push(file);
+    }
+
+    fn hide(&mut self, place: &Path) {
+        self.add(&["--ro-bind".as_ref(), "/dev/null".as_ref(), place.as_ref()]);
+    }
+}
+
+/// Makes the files that a program was granted appear in its sandbox.
+pub fn show(command: &Command, home: &Path) -> Result<Shown, String> {
     let home = home.canonicalize().unwrap_or_else(|_| home.into());
     // By path, so that a folder comes before what is in it. Writing outranks reading.
     let mut grants = BTreeMap::new();
     for (paths, writable) in [(&command.reads, false), (&command.writes, true)] {
         for path in paths {
-            grants.insert(allowed(path, &home)?, writable);
+            let (path, file) = allowed(path, &home)?;
+            grants.insert(path, (file, writable));
         }
     }
-    let mut options = Vec::<OsString>::new();
-    let mut add = |parts: &[&std::ffi::OsStr]| options.extend(parts.iter().map(OsString::from));
-    for (path, writable) in &grants {
-        let option = if *writable { "--bind" } else { "--ro-bind" };
-        add(&[option.as_ref(), path.as_ref(), path.as_ref()]);
-    }
-    let mut masks = BTreeMap::new();
-    for path in grants.keys() {
-        find(path, &home, DEPTH, &mut masks);
-    }
-    for (path, mask) in &masks {
-        let path = path.as_os_str();
-        match mask {
-            Mask::Frozen => add(&["--ro-bind".as_ref(), path, path]),
-            Mask::Folder => add(&["--tmpfs".as_ref(), path, "--remount-ro".as_ref(), path]),
-            Mask::File => add(&["--ro-bind".as_ref(), "/dev/null".as_ref(), path]),
+    let (mut masks, mut frozen) = (BTreeMap::new(), BTreeMap::new());
+    for (path, (file, _)) in &grants {
+        let mut found = BTreeMap::new();
+        find(&place_of(file.as_fd()), path, &home, DEPTH, &mut found);
+        for (inner, mask) in &found {
+            if matches!(mask, Mask::Frozen) {
+                let below = inner.strip_prefix(path).unwrap_or(inner);
+                let how = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+                let opened = open(file.as_fd(), below, OFlags::PATH, how);
+                let opened = opened.map_err(|error| cannot_use(inner, error))?;
+                frozen.insert(inner.clone(), opened);
+            }
         }
+        masks.extend(found);
     }
-    let first = command.writes.iter().chain(&command.reads);
     let folder = match &command.folder {
         Some(folder) => {
             let folder = real(folder)?;
@@ -96,22 +129,105 @@ pub fn options(command: &Command, home: &Path) -> Result<Vec<OsString>, String> 
             }
             Some(folder)
         }
-        None => first
-            .filter_map(|path| real(path).ok())
-            .find(|path| path.is_dir()),
+        None => {
+            let first = command.writes.iter().chain(&command.reads);
+            let mut first = first.filter_map(|path| real(path).ok());
+            first.find(|path| path.is_dir())
+        }
     };
+    let mut shown = Shown::default();
+    for (path, (file, writable)) in grants {
+        shown.bind(file, writable, &path);
+    }
+    for (path, mask) in &masks {
+        let place = path.as_os_str();
+        match mask {
+            Mask::Frozen => {
+                if let Some(file) = frozen.remove(path) {
+                    shown.bind(file, false, path);
+                }
+            }
+            Mask::Folder => {
+                shown.add(&["--tmpfs".as_ref(), place, "--remount-ro".as_ref(), place]);
+            }
+            Mask::File => shown.hide(path),
+        }
+    }
     let folder = folder.unwrap_or_else(|| "/tmp".into());
-    add(&["--chdir".as_ref(), folder.as_ref()]);
-    Ok(options)
+    shown.add(&["--chdir".as_ref(), folder.as_ref()]);
+    Ok(shown)
+}
+
+/// Adds the credentials that the user turned on, for a sandbox whose home folder is `inside`. They
+/// cannot be changed there.
+pub fn show_credentials(
+    credentials: &Credentials,
+    home: &Path,
+    inside: &Path,
+    shown: &mut Shown,
+) -> Result<(), String> {
+    for (file, name) in credentials.files() {
+        let turned_on = format!("{name} is turned on in your settings, but");
+        let source = home.join(file).canonicalize();
+        let source = source.map_err(|error| format!("{turned_on} cannot be read: {error}"))?;
+        let own = home.canonicalize().map(|home| home.join(".rizy"));
+        if own.is_ok_and(|own| source.starts_with(&own) || own.starts_with(&source)) {
+            return Err(format!("{turned_on} it leads to Rizy's own settings"));
+        }
+        let opened = pinned(&source).map_err(|error| format!("{turned_on} {error}"))?;
+        let sockets = sockets(&place_of(opened.as_fd()));
+        let place = inside.join(file);
+        shown.bind(opened, false, &place);
+        for socket in sockets {
+            shown.hide(&place.join(socket));
+        }
+    }
+    for (name, value) in credentials.variables()? {
+        shown.add(&["--setenv".as_ref(), name.as_ref(), &value]);
+    }
+    Ok(())
+}
+
+/// Opens a file below `folder`, as far as `how` allows.
+pub fn open(
+    folder: BorrowedFd<'_>,
+    path: &Path,
+    flags: OFlags,
+    how: ResolveFlags,
+) -> Result<OwnedFd, Errno> {
+    let flags = flags | OFlags::CLOEXEC;
+    // The kernel gives up if something was moved meanwhile. That is rare, unless on purpose.
+    for _ in 0..100 {
+        match openat2(folder, path, flags, Mode::empty(), how) {
+            Err(Errno::AGAIN) => {}
+            other => return other,
+        }
+    }
+    Err(Errno::AGAIN)
+}
+
+/// Opens a path in which there are no links any more.
+fn pinned(path: &Path) -> Result<OwnedFd, String> {
+    let how = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    open(CWD, path, OFlags::PATH, how).map_err(|error| cannot_use(path, error))
+}
+
+/// Where an open folder can be looked into, wherever it was moved.
+pub fn place_of(file: BorrowedFd<'_>) -> PathBuf {
+    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
+}
+
+fn cannot_use(path: &Path, error: impl std::fmt::Display) -> String {
+    format!("{} cannot be used: {error}", path.display())
 }
 
 /// Where a path really leads.
 fn real(path: &Path) -> Result<PathBuf, String> {
-    path.canonicalize()
-        .map_err(|error| format!("{} cannot be used: {error}", path.display()))
+    path.canonicalize().map_err(|error| cannot_use(path, error))
 }
 
-fn allowed(path: &Path, home: &Path) -> Result<PathBuf, String> {
+/// Finds out where a path really leads, and opens that unless it is off limits.
+pub fn allowed(path: &Path, home: &Path) -> Result<(PathBuf, OwnedFd), String> {
     let path = real(path)?;
     let system = SYSTEM.iter().map(Path::new);
     let mut system = system.filter(|place| place.starts_with(&path) || path.starts_with(place));
@@ -122,31 +238,30 @@ fn allowed(path: &Path, home: &Path) -> Result<PathBuf, String> {
         let path = path.display();
         return Err(format!("{path} holds the settings of the user's programs"));
     }
-    if !has_exact_names(&path) {
+    if path
+        .ancestors()
+        .any(|part| mask(part, true, home).is_some())
+    {
+        return Err(format!("{} is private", path.display()));
+    }
+    let file = pinned(&path)?;
+    if !fstatfs(&file).is_ok_and(|system| has_exact_names(system.f_type)) {
         let path = path.display();
         return Err(format!(
             "{path} is on a drive where private files cannot be hidden, such as a Windows drive"
         ));
     }
-    let mut above = path.ancestors();
-    if above.any(|part| mask(part, home).is_some()) {
-        return Err(format!("{} is private", path.display()));
-    }
-    Ok(path)
+    Ok((path, file))
 }
 
-fn has_exact_names(path: &Path) -> bool {
-    let kind = statfs(path).map(|system| system.f_type);
-    kind.is_ok_and(|kind| {
-        EXACT_NAMES
-            .iter()
-            .any(|known| i128::from(*known) == i128::from(kind))
-    })
+fn has_exact_names(system: impl Into<i128>) -> bool {
+    let system = system.into();
+    EXACT_NAMES.iter().any(|known| i128::from(*known) == system)
 }
 
 /// How something private is kept from a program.
-#[derive(Clone, Copy)]
-enum Mask {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mask {
     /// It can be read but not changed.
     Frozen,
     /// An empty folder is shown.
@@ -156,7 +271,7 @@ enum Mask {
 }
 
 /// What to do about a path, going by its name.
-fn mask(path: &Path, home: &Path) -> Option<Mask> {
+pub fn mask(path: &Path, is_folder: bool, home: &Path) -> Option<Mask> {
     let name = path.file_name()?.to_str()?;
     if FROZEN.contains(&name) {
         return Some(Mask::Frozen);
@@ -166,21 +281,23 @@ fn mask(path: &Path, home: &Path) -> Option<Mask> {
         || name == ".env"
         || name.starts_with(".env.")
         || at_home.is_some_and(|place| PRIVATE_AT_HOME.contains(&place));
-    private.then(|| match path.is_dir() {
+    private.then_some(match is_folder {
         true => Mask::Folder,
         false => Mask::File,
     })
 }
 
-/// Looks for private things inside a folder. Links are not followed: what they lead to is not in
-/// the sandbox unless it was granted as well.
-fn find(folder: &Path, home: &Path, depth: usize, found: &mut BTreeMap<PathBuf, Mask>) {
+/// Looks for private things inside a folder, which is found at `at` and called `folder`. Links are
+/// not followed: what they lead to is not in the sandbox unless it was granted as well.
+fn find(at: &Path, folder: &Path, home: &Path, depth: usize, found: &mut BTreeMap<PathBuf, Mask>) {
+    let device = |path: &Path| fs::metadata(path).map(|file| file.dev()).ok();
+    let own_device = device(at);
     // What cannot be listed cannot be read by the program either, since it is the same user.
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(at).into_iter().flatten().flatten() {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        let path = entry.path();
+        let (at, path) = (entry.path(), folder.join(entry.file_name()));
         if kind.is_symlink() {
             continue;
         }
@@ -190,20 +307,22 @@ fn find(folder: &Path, home: &Path, depth: usize, found: &mut BTreeMap<PathBuf, 
             continue;
         }
         // Another drive can be mounted here.
-        let device = |path: &Path| fs::metadata(path).map(|file| file.dev()).ok();
-        if kind.is_dir() && device(&path) != device(folder) && !has_exact_names(&path) {
+        if kind.is_dir()
+            && device(&at) != own_device
+            && !statfs(&at).is_ok_and(|system| has_exact_names(system.f_type))
+        {
             found.insert(path, Mask::Folder);
             continue;
         }
-        if let Some(mask) = mask(&path, home) {
-            found.insert(path.clone(), mask);
-            if matches!(mask, Mask::Frozen) && kind.is_dir() {
-                hooks(&path, found);
+        if let Some(mask) = mask(&path, kind.is_dir(), home) {
+            if mask == Mask::Frozen && kind.is_dir() {
+                hooks(&at, &path, found);
             }
+            found.insert(path, mask);
         } else if kind.is_dir() && depth > 1 {
             let is_generated = |name: &str| GENERATED.contains(&name);
             if !entry.file_name().to_str().is_some_and(is_generated) {
-                find(&path, home, depth - 1, found);
+                find(&at, &path, home, depth - 1, found);
             }
         }
     }
@@ -211,17 +330,36 @@ fn find(folder: &Path, home: &Path, depth: usize, found: &mut BTreeMap<PathBuf, 
 
 /// The hooks of a repository and of the repositories it contains, whose names can have several
 /// parts.
-fn hooks(git: &Path, found: &mut BTreeMap<PathBuf, Mask>) {
-    for entry in fs::read_dir(git).into_iter().flatten().flatten() {
+fn hooks(at: &Path, git: &Path, found: &mut BTreeMap<PathBuf, Mask>) {
+    for entry in fs::read_dir(at).into_iter().flatten().flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
+        let path = git.join(entry.file_name());
         match entry.file_name().to_str() {
             Some("hooks") => {
-                found.insert(entry.path(), Mask::Folder);
+                found.insert(path, Mask::Folder);
             }
             Some("objects" | "refs" | "logs") => {}
-            _ => hooks(&entry.path(), found),
+            _ => hooks(&entry.path(), &path, found),
         }
     }
+}
+
+/// Sockets inside a folder, relative to it. They lead to programs outside the sandbox.
+fn sockets(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = PathBuf::from(entry.file_name());
+        if kind.is_dir() {
+            let inner = sockets(&entry.path());
+            found.extend(inner.iter().map(|socket| name.join(socket)));
+        } else if !kind.is_file() && !kind.is_symlink() {
+            found.push(name);
+        }
+    }
+    found
 }

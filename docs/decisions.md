@@ -13,12 +13,12 @@ Written on 2026-12-23, during phase 4. This is the overview: the reasons behind 
 | 2 Agent core | FR-1 | merged, pull request 3 |
 | 3 Sessions and provenance | FR-4 | merged, pull request 4 |
 | 3 Recording and replay | FR-5 | merged, pull requests 5 and 6 |
-| 4 Safety, part 1: the process sandbox | FR-6.1, 6.3, 6.5 | on `phase-4-sandbox` |
-| 4 Safety, part 2: safe paths and project trust | FR-6.2, 6.7 | next |
-| 4 Safety, part 3: the network gate | FR-6.6 | |
+| 4 Safety, part 1: the process sandbox | FR-6.1, 6.3, 6.5 | merged, pull request 7 |
+| 4 Safety, part 2: safe paths and project trust | FR-6.2, 6.7 | on `phase-4-paths-and-trust` |
+| 4 Safety, part 3: the network gate | FR-6.6 | next |
 | 4 Safety, part 4: virtual machines | FR-6.4 | |
 
-Only `rizy route explain` and `rizy route validate` can be run. Everything else is a library until
+Only `rizy route explain`, `rizy route validate` and `rizy trust` can be run. Everything else is a library until
 the interfaces come in phase 7.
 
 ## How we work

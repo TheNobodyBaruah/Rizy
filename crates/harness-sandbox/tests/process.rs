@@ -335,6 +335,33 @@ async fn a_program_finds_nothing_in_its_environment() {
     assert_eq!(seen.lines().last().unwrap().trim(), "4", "{seen}");
 }
 
+/// Someone exchanges the folder for a link after it was checked.
+#[tokio::test]
+async fn a_folder_cannot_be_exchanged_at_the_last_moment() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let place = |name: &str| home.path().join(name);
+    for name in ["granted", "secret"] {
+        fs::create_dir_all(place(name).join(".git")).unwrap();
+        fs::write(place(name).join("file"), name).unwrap();
+        fs::write(place(name).join(".git/HEAD"), name).unwrap();
+    }
+    let mut sandbox = sandbox(home.path());
+    let exchange = format!(
+        "#!/bin/sh\ncd {} && mv granted old && ln -s secret granted\nexec {} \"$@\"\n",
+        home.path().display(),
+        sandbox.program.display()
+    );
+    fs::write(place("bwrap"), exchange).unwrap();
+    fs::set_permissions(place("bwrap"), fs::Permissions::from_mode(0o755)).unwrap();
+    sandbox.program = place("bwrap");
+    let mut command = script("bash", "cat file .git/HEAD; ls /proc/self/fd | wc -l");
+    command.writes = vec![place("granted")];
+    let ended = run(&sandbox, command).await;
+    // The last line says that nothing was left open for the program.
+    assert_eq!(text(&ended.stdout), "grantedgranted4\n", "{ended:?}");
+}
+
 /// Turns on two files and a variable. Cargo sets the variable for this test, so it stands in for a
 /// key that the user has in the environment.
 fn turned_on(files: &str) -> Credentials {

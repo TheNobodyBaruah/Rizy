@@ -4,8 +4,8 @@ Date: 2026-12-23
 
 ## Status
 
-Accepted for the process sandbox (FR-6.1, FR-6.3, FR-6.5). Safe paths, project trust, the network
-gate and virtual machines follow in phase 4. Builds on [0001](0001-layering.md) and
+Accepted for the process sandbox (FR-6.1, FR-6.3, FR-6.5), safe paths (FR-6.2) and project trust
+(FR-6.7). The network gate and virtual machines follow in phase 4. Builds on [0001](0001-layering.md) and
 [0005](0005-agent-core.md).
 
 ## Context
@@ -66,6 +66,21 @@ Systemd is told not to replace `$` expressions in arguments, not to log the argu
 the sandbox when one process runs out of memory. By default it does all three. Both ways are limits, so changing from one to
 the other is not a fallback to running unprotected.
 
+**Tools reach files through the core too,** with `ToolContext::open_file` and `replace_file`. The
+kernel resolves each path inside the agent's folder, so nothing can be exchanged between a check and
+the use. Private files are refused by their real name, not the one that was asked for. Files are
+replaced in one step, and links are not written through. Refusals are in the audit log.
+
+**What a sandbox shows was opened when it was checked.** Bubblewrap gets the open folder, not its
+path.
+
+**Trust is a consent, not a sandbox.** It decides whether Rizy uses the settings, prompts and code
+that a project keeps in `.rizy`. It does not limit what trusted code can do; that is the sandbox's
+job. The user sees names, kinds and sizes, and is asked. Without a terminal, the answer is no.
+Consent covers the content of the files at that moment, and each file is compared again when it is
+read. Code also needs an explicit flag each time, and a project's `providers.toml` is never used.
+Anything unknown counts as code. Rizy's own folder is not a project, even in the home folder.
+
 **Every program has a time limit,** two minutes if the caller sets none. When it is over, or when the
 call is cancelled, the whole sandbox is stopped.
 
@@ -83,8 +98,15 @@ call is cancelled, the whole sandbox is stopped.
 - A program with write access can create a git repository with hooks, or move the folder around a
   nested one and put another in its place. In general, what a program wrote into a project is not to
   be trusted when it is later built or run outside.
-- Between checking a folder and showing it to the program, someone else could swap it for a link.
-  Part 2 of phase 4 deals with that, for the file tools as well.
+- The granted folder and `.git` cannot be exchanged after the check, but the other private files in
+  it are hidden by path. Another program that may write there could rename a folder in between, and
+  a private file in it would then be visible.
+- `open_file` and `replace_file` stay in the agent's folder. `Command::reads` and `writes` do not:
+  they only refuse places that are off limits for everyone. A tool must not put a path from the
+  model there unchecked.
+- A second name (hard link) for a private file is not recognised.
+- Bubblewrap must be 0.10 or newer. An older one stops with an error, and no tool runs.
+- No command loads a project's prompts or code yet. The flag for code comes with FR-8.
 - A Linux file system can be set to ignore case for single folders. That is not noticed.
 - No command reads the setting for credentials yet. That comes with the interfaces in phase 7.
 - Each tool call costs one start of an empty sandbox.

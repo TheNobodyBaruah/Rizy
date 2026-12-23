@@ -77,3 +77,30 @@ credential_variables = ["HF_TOKEN"]
 
 Part 3 of phase 4 adds placeholders, which let programs use a key without seeing it. That is safer
 wherever it works.
+
+### 8. The kernel checks paths while it opens them
+
+| | |
+| --- | --- |
+| **The PRD says** | Paths are canonicalised and checked against an allowed root before any file operation (FR-6.2). |
+| **We do** | We open the folder once, and the kernel (`openat2`) finds each file inside it and refuses to leave. Folders for a sandbox are opened when they are checked, and bubblewrap shows exactly those (`--ro-bind-fd`). |
+| **Why** | Between a check and the use, another program can swap a folder for a link. Then the checked path leads somewhere else. |
+| **The price** | It needs Linux and bubblewrap 0.10 or newer. An older one does not start, so no tool runs. |
+
+### 9. A project can never name providers
+
+| | |
+| --- | --- |
+| **The PRD says** | A cloned repository cannot redirect the provider endpoint without two separate consents (FR-6.7). |
+| **We do** | A project's `providers.toml` is never used, whatever you agree to. |
+| **Why** | The endpoint decides who receives your keys and prompts. Rule R7 already leaves that to the user, and one careless yes would be enough to lose a key. |
+| **The price** | If a project needs a provider of its own, you add it to your own `~/.rizy/providers.toml`. |
+
+### 10. Trust ends when a file changes
+
+| | |
+| --- | --- |
+| **The PRD says** | Files are inspected by name and metadata only, then the user is asked (FR-6.7). It does not say how long the answer counts. |
+| **We do** | The same, and then we save a hash of each file in the project's `.rizy` folder. If one changes, or a new one appears, the project is not trusted until you agree again. |
+| **Why** | Otherwise a project could be harmless when you agree, and bring something else with the next `git pull`. |
+| **The price** | You are asked again after each such change. |

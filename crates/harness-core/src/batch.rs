@@ -8,7 +8,7 @@ use crate::{
     session::Record,
 };
 use harness_ai::{Content, ToolSpec};
-use harness_ext::{Progress, RunCommand, Tool, ToolContext, ToolFault, ToolOutput};
+use harness_ext::{Progress, ReachFiles, RunCommand, Tool, ToolContext, ToolFault, ToolOutput};
 use harness_trace::{ContentHash, ToolEnd, Tracer};
 use jsonschema::Validator;
 use serde_json::Value;
@@ -352,7 +352,9 @@ impl Running {
         progress: mpsc::Sender<Progress>,
     ) {
         let runner = Arc::clone(guard) as Arc<dyn RunCommand>;
-        let context = ToolContext::new(call.id.clone(), cancel.child_token(), progress, runner);
+        let files = Arc::clone(guard) as Arc<dyn ReachFiles>;
+        let cancel = cancel.child_token();
+        let context = ToolContext::new(call.id.clone(), cancel, progress, runner, files);
         let (tool, arguments) = (Arc::clone(&job.tool), call.arguments.clone());
         let task = self
             .tasks

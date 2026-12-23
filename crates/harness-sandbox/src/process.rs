@@ -165,14 +165,16 @@ impl ProcessSandbox {
         }
         let (asked, home) = (command.clone(), self.home.clone());
         // This looks through folders, which can take a moment.
-        let granted = tokio::task::spawn_blocking(move || grants::options(&asked, &home)).await;
-        let granted = granted.map_err(|error| Self::unavailable(error.to_string()))?;
-        let mut granted = granted.map_err(refused)?;
-        let shown = self
-            .credentials
-            .options(&self.home, Path::new(SANDBOX_HOME));
-        granted.extend(shown.map_err(refused)?);
-        let options = self.options(command, granted);
+        let credentials = self.credentials.clone();
+        let look = move || {
+            let mut shown = grants::show(&asked, &home)?;
+            grants::show_credentials(&credentials, &home, Path::new(SANDBOX_HOME), &mut shown)?;
+            Ok(shown)
+        };
+        let shown = tokio::task::spawn_blocking(look).await;
+        let shown = shown.map_err(|error| Self::unavailable(error.to_string()))?;
+        let shown = shown.map_err(refused)?;
+        let options = self.options(command, shown.options);
         let filter = syscalls::filter();
         let filter =
             filter.ok_or_else(|| Self::unavailable("this kind of processor is not supported"))?;
@@ -200,16 +202,19 @@ impl ProcessSandbox {
         process.arg("--").arg(&command.program).args(&command.args);
         process.stdin(Stdio::piped()).stdout(Stdio::piped());
         process.stderr(Stdio::piped());
-        let shared: [RawFd; 3] = files.named().map(|(_, file)| file.as_raw_fd());
+        let shared = files.named().map(|(_, file)| file.as_raw_fd());
+        let shared = shown.open.iter().map(AsRawFd::as_raw_fd).chain(shared);
+        let shared: Vec<RawFd> = shared.collect();
         let share = move || {
-            for number in shared {
-                // SAFETY: `files` keeps these open until after the process was started.
-                let file = unsafe { BorrowedFd::borrow_raw(number) };
+            for number in &shared {
+                // SAFETY: `files` and `shown` keep these open until after the process was started.
+                let file = unsafe { BorrowedFd::borrow_raw(*number) };
                 fcntl_setfd(file, FdFlags::empty())?;
             }
             Ok(())
         };
-        // SAFETY: between fork and exec, `share` makes only system calls and allocates nothing.
+        // SAFETY: between fork and exec, `share` makes only system calls. It neither allocates nor
+        // frees anything.
         unsafe { process.pre_exec(share) };
         let child = process.spawn().map_err(|error| {
             let program = self.program.display();

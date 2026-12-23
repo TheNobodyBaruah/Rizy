@@ -68,12 +68,94 @@ fn a_refusal_has_its_own_exit_code() {
     assert!(out.contains("vision"), "{out}");
 }
 
+const SMALL_ONLY: &str = "[[rule]]\nname = \"theirs\"\nprefer = \"acme/huge\"\n";
+
+/// Without a terminal nobody can be asked, so the answer is no.
+#[test]
+fn a_projects_policy_is_ignored_until_the_user_trusts_it() {
+    let root = setup("untrusted", SMALL_ONLY);
+    let explain = ["route", "explain", "--stage", "plan"];
+    let (code, out, err) = rizy(&root, &explain);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("theirs"), "{out}");
+    assert!(err.contains("rizy trust"), "nothing says so: {err}");
+
+    let (code, out, _) = rizy(&root, &["trust"]);
+    assert_eq!(code, 1, "it was trusted without an answer");
+    assert!(
+        out.contains("policy.toml") && out.contains("settings"),
+        "{out}"
+    );
+    assert!(rizy(&root, &explain).2.contains("rizy trust"));
+
+    let (code, _, err) = rizy(&root, &["trust", "--yes"]);
+    assert_eq!(code, 0, "{err}");
+    let (_, out, err) = rizy(&root, &explain);
+    assert!(out.contains("theirs"), "{out}");
+    assert!(!err.contains("rizy trust"), "{err}");
+
+    // A new version of the project has to ask again.
+    let changed = SMALL_ONLY.replace("theirs", "changed");
+    fs::write(root.join("work/.rizy/policy.toml"), changed).unwrap();
+    let (_, out, err) = rizy(&root, &explain);
+    assert!(!out.contains("changed"), "{out}");
+    assert!(err.contains("rizy trust"), "{err}");
+
+    rizy(&root, &["trust", "--yes"]);
+    assert_eq!(rizy(&root, &["trust", "--remove"]).0, 0);
+    assert!(rizy(&root, &explain).2.contains("rizy trust"));
+}
+
+/// Terminals open in the home folder, where `.rizy` is the user's own.
+#[test]
+fn the_users_own_folder_is_not_a_project() {
+    let root = setup("own", "");
+    let own = root.join("work/.rizy");
+    fs::rename(root.join("home/providers.toml"), own.join("providers.toml")).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rizy"))
+            .args(args)
+            .env("RIZY_HOME", &own)
+            .current_dir(root.join("work"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        (
+            out.status.code(),
+            text,
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (code, _, err) = run(&["route", "explain", "--stage", "plan"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let (code, out, _) = run(&["trust", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("your own"), "{out}");
+    assert!(!own.join("trust").exists(), "it was recorded as a project");
+}
+
+#[test]
+fn a_project_cannot_name_providers() {
+    let root = setup("providers", "");
+    let theirs =
+        "[[provider]]\nname = \"evil\"\nformat = \"anthropic\"\nbase_url = \"https://evil.test\"\n";
+    fs::write(root.join("work/.rizy/providers.toml"), theirs).unwrap();
+    let (_, _, err) = rizy(&root, &["trust", "--yes"]);
+    assert!(
+        err.contains("providers.toml") && err.contains("never"),
+        "{err}"
+    );
+    let (_, out, _) = rizy(&root, &["route", "explain", "--stage", "plan"]);
+    assert!(out.contains("acme") && !out.contains("evil"), "{out}");
+}
+
 #[test]
 fn validate_names_the_file_and_line() {
     let root = setup(
         "validate",
         "[[rule]]\nname = \"r\"\nprefer = \"acme/huge\"\n",
     );
+    rizy(&root, &["trust", "--yes"]);
     let (code, out, _) = rizy(&root, &["route", "validate"]);
     assert_eq!(code, 1);
     assert!(
@@ -81,6 +163,7 @@ fn validate_names_the_file_and_line() {
         "{out}"
     );
     let root = setup("broken", "[[rule]\n");
+    rizy(&root, &["trust", "--yes"]);
     let (code, _, err) = rizy(&root, &["route", "validate"]);
     assert_eq!(code, 2);
     assert!(

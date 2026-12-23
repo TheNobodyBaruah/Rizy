@@ -1,6 +1,6 @@
 use harness_types::{Command, Ended};
 use serde_json::Value;
-use std::{fmt, pin::Pin};
+use std::{fmt, fs::File, pin::Pin};
 
 /// A boxed future, so [`Sandbox`] can be used as a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -89,4 +89,40 @@ pub trait AuditLog: Send + Sync {
     /// # Errors
     /// Returns the reason if it could not be written.
     fn write(&self, actor: &str, action: &str, detail: &Value) -> Result<(), String>;
+}
+
+/// Why a file could not be used.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FenceError {
+    /// The path is off limits.
+    #[error("{path:?} may not be used: {reason}")]
+    Refused {
+        /// As it was given.
+        path: String,
+        /// Why.
+        reason: String,
+    },
+    /// The path is fine, but the operation did not work.
+    #[error("{path:?}: {reason}")]
+    Failed {
+        /// As it was given.
+        path: String,
+        /// Why.
+        reason: String,
+    },
+}
+
+/// The one folder whose files a tool can reach.
+pub trait Folder: Send + Sync {
+    /// Opens a file for reading.
+    ///
+    /// # Errors
+    /// Returns [`FenceError`] if it is off limits or cannot be opened.
+    fn open(&self, path: &str) -> Result<File, FenceError>;
+
+    /// Creates a file or replaces all of its content, in one step: nobody ever sees half of it.
+    ///
+    /// # Errors
+    /// Returns [`FenceError`] if it is off limits or cannot be written.
+    fn replace(&self, path: &str, content: &[u8]) -> Result<(), FenceError>;
 }
