@@ -448,6 +448,8 @@ pub struct Pretend {
     behaviour: Behaviour,
     programs: Log,
     stopped: Arc<AtomicBool>,
+    /// What programs can see.
+    pub credentials: Vec<String>,
 }
 
 impl Pretend {
@@ -456,6 +458,7 @@ impl Pretend {
             behaviour,
             programs: Log::default(),
             stopped: Arc::default(),
+            credentials: Vec::new(),
         }
     }
 
@@ -521,6 +524,10 @@ impl Sandbox for Pretend {
                 Behaviour::Stuck => std::future::pending().await,
             }
         })
+    }
+
+    fn credentials(&self) -> Vec<String> {
+        self.credentials.clone()
     }
 
     fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, SandboxError>> {

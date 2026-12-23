@@ -1,6 +1,8 @@
 //! The process sandbox, which uses bubblewrap (FR-6.3, FR-6.5).
 
-use crate::{BoxFuture, Command, Ended, Sandbox, SandboxError, Tier, grants, syscalls};
+use crate::{
+    BoxFuture, Command, Credentials, Ended, Sandbox, SandboxError, Tier, grants, syscalls,
+};
 use harness_types::secrets;
 use rustix::{
     fs::{MemfdFlags, memfd_create},
@@ -30,6 +32,9 @@ use tokio::{
 
 /// How long an empty sandbox may take.
 const CHECK_LIMIT: Duration = Duration::from_secs(20);
+
+/// The home folder that a program sees.
+const SANDBOX_HOME: &str = "/tmp";
 
 /// How long to wait for the last output of a program that was stopped.
 const LAST_WORDS: Duration = Duration::from_secs(2);
@@ -75,6 +80,8 @@ pub struct ProcessSandbox {
     pub limits: Limits,
     /// Whether memory is limited with cgroups. If absent, that is found out on first use.
     pub cgroups: Option<bool>,
+    /// What programs may see of the user's credentials. Nothing, unless the user says so.
+    pub credentials: Credentials,
     home: PathBuf,
     found: OnceCell<bool>,
 }
@@ -88,6 +95,7 @@ impl ProcessSandbox {
             program: "/usr/bin/bwrap".into(),
             limits: Limits::default(),
             cgroups: None,
+            credentials: Credentials::default(),
             home: home.into(),
             found: OnceCell::new(),
         }
@@ -159,7 +167,12 @@ impl ProcessSandbox {
         // This looks through folders, which can take a moment.
         let granted = tokio::task::spawn_blocking(move || grants::options(&asked, &home)).await;
         let granted = granted.map_err(|error| Self::unavailable(error.to_string()))?;
-        let options = self.options(command, granted.map_err(refused)?);
+        let mut granted = granted.map_err(refused)?;
+        let shown = self
+            .credentials
+            .options(&self.home, Path::new(SANDBOX_HOME));
+        granted.extend(shown.map_err(refused)?);
+        let options = self.options(command, granted);
         let filter = syscalls::filter();
         let filter =
             filter.ok_or_else(|| Self::unavailable("this kind of processor is not supported"))?;
@@ -214,7 +227,7 @@ impl ProcessSandbox {
         add(&["--hostname", "sandbox", "--clearenv"]);
         let standard = [
             ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            ("HOME", "/tmp"),
+            ("HOME", SANDBOX_HOME),
             ("TMPDIR", "/tmp"),
             ("LANG", "C.UTF-8"),
         ];
@@ -289,6 +302,9 @@ impl ProcessSandbox {
             }
         };
         ended.truncated = more_out || more_err;
+        for text in [&mut ended.stdout, &mut ended.stderr] {
+            self.credentials.redact(text);
+        }
         let report = files.report();
         match (&status, report.code) {
             (Some(Ok(_)), Some(code)) => ended.code = code,
@@ -318,6 +334,10 @@ impl ProcessSandbox {
 impl Sandbox for ProcessSandbox {
     fn tier(&self) -> Tier {
         Tier::Process
+    }
+
+    fn credentials(&self) -> Vec<String> {
+        self.credentials.names()
     }
 
     fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>> {

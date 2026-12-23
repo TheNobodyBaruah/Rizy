@@ -49,6 +49,12 @@ allowed. A project that is to be worked on must be on the Linux disk.
 **Its environment starts empty.** A command with a known kind of key in its variables,
 arguments or input is refused.
 
+**The user can turn credentials on,** one file or variable at a time, for all programs. Only the
+user's own settings count. A file appears in the sandbox's home folder, where programs look for it,
+and cannot be changed. It stays hidden in a granted project. If something is turned on but missing,
+no tool runs, and the error says why. Values of variables are removed from output; that prevents
+accidents, not theft.
+
 **System calls are filtered.** Only local sockets can be opened. The network namespace alone is not
 enough: under WSL we could open `AF_VSOCK`, which reaches Windows, and could start Windows programs
 from a plain bubblewrap sandbox. The filter is written by hand, about twenty instructions, for x86-64
@@ -80,6 +86,7 @@ call is cancelled, the whole sandbox is stopped.
 - Between checking a folder and showing it to the program, someone else could swap it for a link.
   Part 2 of phase 4 deals with that, for the file tools as well.
 - A Linux file system can be set to ignore case for single folders. That is not noticed.
+- No command reads the setting for credentials yet. That comes with the interfaces in phase 7.
 - Each tool call costs one start of an empty sandbox.
 - The tests need bubblewrap and fail without it. Five are marked as ignored, because they need cgroups
   or Windows, which the hooks or CI do not have. With `RIZY_TEST_CGROUPS=1` the others use cgroups too.

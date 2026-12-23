@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(target_os = "linux")]
 
-use harness_sandbox::{Command, Ended, ProcessSandbox, Sandbox};
+use harness_sandbox::{Command, Credentials, Ended, ProcessSandbox, Sandbox};
 use std::{fs, net::TcpListener, path::Path, time::Duration};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
@@ -333,6 +333,71 @@ async fn a_program_finds_nothing_in_its_environment() {
     assert!(!seen.contains("CARGO"), "{seen}");
     // Its input, output and errors, and the folder that `ls` lists.
     assert_eq!(seen.lines().last().unwrap().trim(), "4", "{seen}");
+}
+
+/// Turns on two files and a variable. Cargo sets the variable for this test, so it stands in for a
+/// key that the user has in the environment.
+fn turned_on(files: &str) -> Credentials {
+    let settings = format!(
+        "[sandbox]\ncredentials = true\ncredential_files = [{files}]\n\
+         credential_variables = [\"CARGO_PKG_NAME\"]"
+    );
+    Credentials::load(&settings, "").unwrap()
+}
+
+#[tokio::test]
+async fn a_program_sees_the_credentials_that_the_user_turned_on() {
+    let home = tempfile::tempdir().unwrap();
+    for file in [".aws/credentials", ".aws/other", ".ssh/id_ed25519"] {
+        let path = home.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "made up").unwrap();
+    }
+    let _socket = std::os::unix::net::UnixListener::bind(home.path().join(".ssh/agent")).unwrap();
+    let look = script(
+        "bash",
+        "cd; find .aws .ssh -type f; echo x >> .aws/credentials; echo ${#CARGO_PKG_NAME}",
+    );
+    let mut sandbox = sandbox(home.path());
+    let seen = text(&run(&sandbox, look.clone()).await.stdout);
+    assert_eq!(seen, "0\n", "they are off by default");
+
+    sandbox.credentials = turned_on("\"~/.aws/credentials\"");
+    let ended = run(&sandbox, look.clone()).await;
+    // Only what was named, and `harness-sandbox` has 15 letters.
+    assert_eq!(text(&ended.stdout), ".aws/credentials\n15\n", "{ended:?}");
+    let kept = fs::read_to_string(home.path().join(".aws/credentials")).unwrap();
+    assert_eq!(kept, "made up", "a program changed a credential");
+
+    sandbox.credentials = turned_on("\"~/.ssh\"");
+    let seen = text(&run(&sandbox, look).await.stdout);
+    assert_eq!(seen, ".ssh/id_ed25519\n15\n");
+    let connect = script(
+        "python3",
+        "
+import os, socket
+os.chdir(os.environ['HOME'] + '/.ssh')
+print(os.path.exists('agent'))
+try:
+    socket.socket(socket.AF_UNIX).connect('agent')
+    print('connected')
+except OSError:
+    print('refused')
+",
+    );
+    let seen = text(&run(&sandbox, connect).await.stdout);
+    assert_eq!(seen, "True\nrefused\n", "a program outside can be reached");
+}
+
+/// What a program prints goes to the model, which can be a service on the internet.
+#[tokio::test]
+async fn a_credential_is_removed_from_the_output() {
+    let mut sandbox = sandbox(Path::new("/nonexistent"));
+    sandbox.credentials = turned_on("");
+    let command = script("bash", "echo a $CARGO_PKG_NAME b; echo $CARGO_PKG_NAME >&2");
+    let ended = run(&sandbox, command).await;
+    assert_eq!(text(&ended.stdout), "a [REDACTED] b\n");
+    assert_eq!(text(&ended.stderr), "[REDACTED]\n");
 }
 
 /// Adds to a file from several background processes that ignore polite requests to stop.

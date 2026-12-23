@@ -44,6 +44,7 @@ the interfaces come in phase 7.
   is explained in [prd-changes.md](prd-changes.md).
 - Phase 4 is split into four pull requests.
 - The network gate opens HTTPS with a temporary certificate that only the sandbox trusts.
+- Sandboxed programs see no real credentials unless the user turns single ones on. Off is the default.
 - There is no real GPU sandbox until there is a machine to test it on. GPU jobs are refused.
 - The Anthropic adapter stays marked as untested against the real service.
 

@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(target_os = "linux")]
 
-use harness_sandbox::{Command, ProcessSandbox, Sandbox, SandboxError};
+use harness_sandbox::{Command, Credentials, ProcessSandbox, Sandbox, SandboxError};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -157,4 +157,25 @@ async fn a_windows_drive_cannot_be_granted() {
     let mut command = Command::new("true");
     command.reads = vec![folder.path().into()];
     assert_refused(&with_script(&home, "exit 0"), command).await;
+}
+
+/// Otherwise the program would fail later, and nobody would know why.
+#[tokio::test]
+async fn a_credential_that_is_turned_on_but_missing_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".rizy")).unwrap();
+    symlink(home.path().join(".rizy"), home.path().join(".link")).unwrap();
+    let mut sandbox = with_script(&home, "exit 0");
+    for (setting, name) in [
+        ("credential_variables = [\"RIZY_NOT_SET\"]", "RIZY_NOT_SET"),
+        ("credential_files = [\"~/.missing\"]", "~/.missing"),
+        // It leads to Rizy's own settings.
+        ("credential_files = [\"~/.link\"]", "~/.link"),
+    ] {
+        let settings = format!("[sandbox]\ncredentials = true\n{setting}");
+        sandbox.credentials = Credentials::load(&settings, "").unwrap();
+        let error = sandbox.run(Command::new("true")).await.unwrap_err();
+        assert!(matches!(error, SandboxError::Refused { .. }), "{error}");
+        assert!(error.to_string().contains(name), "{error}");
+    }
 }

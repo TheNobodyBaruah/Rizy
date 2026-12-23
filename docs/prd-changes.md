@@ -57,3 +57,23 @@ listed here with its reason. Differences from before phase 4 are in the decision
 | **We do** | Nothing under `/mnt/c` can be given to a sandboxed program. |
 | **Why** | Files are hidden by name, and on such a drive one file has several names: `.ENV` also opens `.env`. We cannot hide a file there reliably, so we refuse. |
 | **The price** | A project that Rizy works on must be on the Linux disk, for example in your Linux home folder. |
+
+### 7. You can let programs see real credentials
+
+| | |
+| --- | --- |
+| **The PRD says** | Sandboxes never receive real credentials, only placeholders (FR-6.6). |
+| **We do** | That is the default. You can turn on single files and environment variables in your own settings, and off again. A project's settings cannot. |
+| **Why** | The user decided this on 2026-12-23. Some programs work only with a real key, and it is the user's key and the user's choice. |
+| **What stays** | Everything is off until you turn it on. The files cannot be changed, and Rizy's own settings can never be shown. The audit log names what each program could see. |
+| **The price** | A program that sees a key can copy it into its output or into a file. Output goes to the model, which may be an online service. We remove the values of variables from the output, but not the contents of files, and a program that wants to can get around that. |
+
+```toml
+[sandbox]
+credentials = true                             # leave this out, or set false, to turn it off
+credential_files = ["~/.aws/credentials"]
+credential_variables = ["HF_TOKEN"]
+```
+
+Part 3 of phase 4 adds placeholders, which let programs use a key without seeing it. That is safer
+wherever it works.

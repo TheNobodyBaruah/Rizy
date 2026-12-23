@@ -282,3 +282,20 @@ async fn a_refused_call_stays_refused() {
     let finished = rig.drain().iter().filter(|event| finished(event)).count();
     assert_eq!(finished, 2, "one result for each call");
 }
+
+#[tokio::test]
+async fn the_audit_log_names_the_credentials_that_a_command_could_see() {
+    for names in [vec![], vec!["HF_TOKEN".to_owned()]] {
+        let audit = Arc::new(Notes::default());
+        let mut sandbox = Pretend::working();
+        sandbox.credentials = names.clone();
+        let safety = Safety::new(Arc::new(sandbox), audit.clone());
+        let steps = vec![Step::Calls(vec![("shell", n(1))])];
+        let tools = vec![shameless(&Log::default())];
+        let mut rig = rig_with(steps, tools, "", |c| c.safety = Some(safety));
+        rig.run("go").await;
+        let entries = audit.entries();
+        let command = entries.iter().find(|(action, _)| action == "command");
+        assert_eq!(command.unwrap().1["credentials"], json!(names));
+    }
+}

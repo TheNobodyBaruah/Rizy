@@ -213,7 +213,10 @@ impl Guard {
         }
         let sandbox = &audited.safety.sandbox;
         // The program only: arguments can hold what the user pasted.
-        let program = json!({ "program": command.program });
+        let program = json!({
+            "program": command.program,
+            "credentials": sandbox.credentials(),
+        });
         audited
             .write("command", sandbox.tier().as_str(), &program)
             .map_err(|error| self.failed(error))?;

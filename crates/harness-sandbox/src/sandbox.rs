@@ -72,6 +72,11 @@ pub trait Sandbox: Send + Sync {
     /// Starts and ends an empty sandbox, to find out whether that works right now.
     fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>>;
 
+    /// Names of the credentials that the user lets programs see, for the audit log.
+    fn credentials(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Runs a program and waits for it. A program that fails is not an error. Dropping the future
     /// stops the program and everything it started.
     fn run(&self, command: Command) -> BoxFuture<'_, Result<Ended, SandboxError>>;
