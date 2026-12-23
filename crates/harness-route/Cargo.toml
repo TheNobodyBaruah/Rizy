@@ -12,6 +12,12 @@ workspace = true
 # crates/harness-layering/src/lib.rs; docs/adr/0001-layering.md says why.
 [dependencies]
 harness-ai = { path = "../harness-ai" }
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.23"
+toml = "1.2.3"
 
 [build-dependencies]
 harness-layering = { path = "../harness-layering" }
+
+[dev-dependencies]
+serde_json = "1.0.157"
