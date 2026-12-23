@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: cargo fetch --locked
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      # A new network namespace has only loopback, so a test that needs the internet fails.
+      - name: Test with networking disabled
+        run: |
+          cat > "$RUNNER_TEMP/test.sh" <<'EOF'
+          set -eu
+          if curl -sS -m 5 https://index.crates.io/config.json; then
+            echo "networking is not disabled" >&2
+            exit 1
+          fi
+          cargo test --workspace --locked --offline
+          EOF
+          sudo unshare --net sh -c \
+            "ip link set lo up && exec sudo -u '$USER' env 'PATH=$PATH' 'HOME=$HOME' sh '$RUNNER_TEMP/test.sh'"

@@ -1,0 +1,24 @@
+[package]
+name = "harness-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Dependencies point downward only. The allowed list for each crate is in
+# crates/harness-layering/src/lib.rs; docs/adr/0001-layering.md says why.
+[dependencies]
+harness-types = { path = "../harness-types" }
+harness-ai = { path = "../harness-ai" }
+harness-route = { path = "../harness-route" }
+harness-store = { path = "../harness-store" }
+harness-trace = { path = "../harness-trace" }
+harness-ext = { path = "../harness-ext" }
+harness-sandbox = { path = "../harness-sandbox" }
+harness-compute = { path = "../harness-compute" }
+
+[build-dependencies]
+harness-layering = { path = "../harness-layering" }
