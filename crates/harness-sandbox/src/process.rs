@@ -45,7 +45,7 @@ const SANDBOX_HOME: &str = "/tmp";
 const HELPER: &str = "/run/rizy/way-out";
 
 /// Where programs look for the certificates that they trust.
-const TRUSTED: &str = "/etc/ssl/certs/ca-certificates.crt";
+pub(crate) const TRUSTED: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 /// Variables that name that file, for programs that look elsewhere.
 const TRUSTED_ENV: [&str; 7] = [
@@ -66,6 +66,58 @@ const LAST_WORDS: Duration = Duration::from_secs(2);
 
 /// What services need to know to be reached, for `systemd-run` only.
 const SYSTEMD_ENV: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+
+/// What every program finds in its environment.
+pub(crate) const STANDARD_ENV: [(&str, &str); 4] = [
+    ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+    ("HOME", SANDBOX_HOME),
+    ("TMPDIR", "/tmp"),
+    ("LANG", "C.UTF-8"),
+];
+
+/// What it finds there in addition if there is a gate.
+pub(crate) fn network_env(gate: &Gate) -> Vec<(String, String)> {
+    let proxy = format!("http://127.0.0.1:{PORT}");
+    let proxy = PROXY_ENV.iter().map(|name| (*name, proxy.as_str()));
+    let trusted = TRUSTED_ENV.iter().map(|name| (*name, TRUSTED));
+    let all = proxy.chain(trusted).chain(gate.placeholders());
+    all.map(|(name, value)| (name.into(), value.into()))
+        .collect()
+}
+
+/// Refuses a command that would hand a real key to its program.
+pub(crate) fn check_secrets(command: &Command) -> Result<(), SandboxError> {
+    let refused = |reason| Err(SandboxError::Refused { reason });
+    for (name, value) in &command.env {
+        if secrets::find(value).is_some() {
+            return refused(format!("{name} holds a real credential"));
+        }
+    }
+    let mut rest = command.args.iter().map(|argument| argument.as_bytes());
+    let is_real = |bytes: &[u8]| secrets::find(&String::from_utf8_lossy(bytes)).is_some();
+    if rest.any(is_real) || is_real(&command.stdin) {
+        return refused("its arguments or input hold a real credential".into());
+    }
+    Ok(())
+}
+
+/// Lets a process that is yet to be started inherit open files.
+///
+/// # Safety
+/// They must stay open until it was started.
+pub(crate) unsafe fn share(process: &mut Process, files: Vec<RawFd>) {
+    let share = move || {
+        for number in &files {
+            // SAFETY: the caller keeps it open.
+            let file = unsafe { BorrowedFd::borrow_raw(*number) };
+            fcntl_setfd(file, FdFlags::empty())?;
+        }
+        Ok(())
+    };
+    // SAFETY: between fork and exec, `share` makes only system calls. It neither allocates nor
+    // frees anything.
+    unsafe { process.pre_exec(share) };
+}
 
 /// Bounds on each program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +161,7 @@ pub struct ProcessSandbox {
     pub credentials: Credentials,
     /// What programs may reach on the internet. Nothing, unless the user says so.
     pub network: Network,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     found: OnceCell<bool>,
 }
 
@@ -146,7 +198,7 @@ impl ProcessSandbox {
     }
 
     /// Runs what follows with limits on all of it together.
-    fn systemd(&self) -> Process {
+    pub(crate) fn systemd(&self) -> Process {
         let mut process = Process::new("/usr/bin/systemd-run");
         process.args(["--user", "--scope", "--quiet", "--collect"]);
         // Otherwise it replaces `$` expressions in the program's arguments. Versions that do not
@@ -179,18 +231,6 @@ impl ProcessSandbox {
 
     async fn start(&self, command: &Command, record: Recorder) -> Result<Running, SandboxError> {
         let refused = |reason| SandboxError::Refused { reason };
-        for (name, value) in &command.env {
-            if secrets::find(value).is_some() {
-                return Err(refused(format!("{name} holds a real credential")));
-            }
-        }
-        let mut rest = command.args.iter().map(|argument| argument.as_bytes());
-        let is_real = |bytes: &[u8]| secrets::find(&String::from_utf8_lossy(bytes)).is_some();
-        if rest.any(is_real) || is_real(&command.stdin) {
-            return Err(refused(
-                "its arguments or input hold a real credential".into(),
-            ));
-        }
         let (asked, home) = (command.clone(), self.home.clone());
         // This looks through folders, which can take a moment.
         let credentials = self.credentials.clone();
@@ -245,19 +285,8 @@ impl ProcessSandbox {
         let own = way_out.iter();
         let own = own.flat_map(|own| [own.inner.as_raw_fd(), own.certificate.as_raw_fd()]);
         let shared = shared.chain(own);
-        let shared: Vec<RawFd> = shared.collect();
-        let share = move || {
-            for number in &shared {
-                // SAFETY: `files`, `shown` and `way_out` keep these open until after the process
-                // was started.
-                let file = unsafe { BorrowedFd::borrow_raw(*number) };
-                fcntl_setfd(file, FdFlags::empty())?;
-            }
-            Ok(())
-        };
-        // SAFETY: between fork and exec, `share` makes only system calls. It neither allocates nor
-        // frees anything.
-        unsafe { process.pre_exec(share) };
+        // SAFETY: `files`, `shown` and `way_out` keep these open until after the process was started.
+        unsafe { share(&mut process, shared.collect()) };
         let child = process.spawn().map_err(|error| {
             let program = self.program.display();
             Self::unavailable(format!("{program} cannot be started: {error}"))
@@ -282,13 +311,7 @@ impl ProcessSandbox {
         add(&["--unshare-all", "--unshare-user", "--disable-userns"]);
         add(&["--die-with-parent", "--new-session", "--cap-drop", "ALL"]);
         add(&["--hostname", "sandbox", "--clearenv"]);
-        let standard = [
-            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            ("HOME", SANDBOX_HOME),
-            ("TMPDIR", "/tmp"),
-            ("LANG", "C.UTF-8"),
-        ];
-        for (name, value) in standard {
+        for (name, value) in STANDARD_ENV {
             add(&["--setenv", name, value]);
         }
         for (name, value) in &command.env {
@@ -308,15 +331,8 @@ impl ProcessSandbox {
         if let Some(way_out) = way_out {
             let certificate = way_out.certificate.as_raw_fd().to_string();
             add(&["--ro-bind-data", &certificate, TRUSTED]);
-            let proxy = format!("http://127.0.0.1:{PORT}");
-            for name in PROXY_ENV {
-                add(&["--setenv", name, &proxy]);
-            }
-            for name in TRUSTED_ENV {
-                add(&["--setenv", name, TRUSTED]);
-            }
-            for (name, placeholder) in way_out.gate.placeholders() {
-                add(&["--setenv", name, placeholder]);
+            for (name, value) in network_env(&way_out.gate) {
+                add(&["--setenv", &name, &value]);
             }
             let helper = way_out.helper.to_string_lossy();
             add(&["--ro-bind", &helper, HELPER]);
@@ -331,7 +347,8 @@ impl ProcessSandbox {
         options
     }
 
-    async fn execute(
+    /// Runs a program that this crate trusts, or that was checked.
+    pub(crate) async fn execute(
         &self,
         command: Command,
         limit: Duration,
@@ -447,7 +464,7 @@ impl Sandbox for ProcessSandbox {
         })
     }
 
-    fn hosts(&self) -> Vec<String> {
+    fn hosts(&self, _: &Command) -> Vec<String> {
         self.network.hosts()
     }
 
@@ -457,7 +474,11 @@ impl Sandbox for ProcessSandbox {
         record: Recorder,
     ) -> BoxFuture<'_, Result<Ended, SandboxError>> {
         let limit = command.timeout.unwrap_or(self.limits.timeout);
-        Box::pin(self.execute(command, limit, record))
+        Box::pin(async move {
+            Tier::Process.admit(&command)?;
+            check_secrets(&command)?;
+            self.execute(command, limit, record).await
+        })
     }
 }
 
@@ -522,7 +543,7 @@ impl WayOut {
 }
 
 /// A file that is only in memory.
-fn memory(content: &[u8]) -> io::Result<File> {
+pub(crate) fn memory(content: &[u8]) -> io::Result<File> {
     let mut file = File::from(memfd_create("sandbox", MemfdFlags::CLOEXEC)?);
     file.write_all(content)?;
     file.rewind()?;
@@ -530,7 +551,7 @@ fn memory(content: &[u8]) -> io::Result<File> {
 }
 
 /// Files in memory through which bubblewrap is told what to do, and tells what it did.
-struct Files {
+pub(crate) struct Files {
     /// Not on the command line, where every user of the machine could read it.
     options: File,
     filter: File,
@@ -546,7 +567,7 @@ struct Report {
 }
 
 impl Files {
-    fn new(options: &[OsString], filter: &[u8]) -> io::Result<Self> {
+    pub(crate) fn new(options: &[OsString], filter: &[u8]) -> io::Result<Self> {
         let mut joined = Vec::new();
         for option in options {
             let option: &OsStr = option;
@@ -563,7 +584,7 @@ impl Files {
         })
     }
 
-    fn named(&self) -> [(&'static str, &File); 3] {
+    pub(crate) fn named(&self) -> [(&'static str, &File); 3] {
         [
             ("--args", &self.options),
             ("--seccomp", &self.filter),
@@ -591,7 +612,7 @@ impl Files {
 }
 
 /// Reads everything, so that the program never waits, but keeps only the beginning.
-async fn read(
+pub(crate) async fn read(
     from: Option<impl AsyncRead + Unpin>,
     keep: usize,
     into: &mut Vec<u8>,

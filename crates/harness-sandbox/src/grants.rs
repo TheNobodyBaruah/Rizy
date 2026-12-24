@@ -71,6 +71,12 @@ const GENERATED: &[&str] = &["target", "node_modules"];
 pub struct Shown {
     pub options: Vec<OsString>,
     pub open: Vec<OwnedFd>,
+    /// The same in words, for a virtual machine: where the program starts,
+    pub folder: PathBuf,
+    /// what it may read or also change,
+    pub grants: Vec<(PathBuf, bool)>,
+    /// and what inside of that nobody can change.
+    pub fixed: Vec<PathBuf>,
 }
 
 impl Shown {
@@ -135,8 +141,12 @@ pub fn show(command: &Command, home: &Path) -> Result<Shown, String> {
             first.find(|path| path.is_dir())
         }
     };
-    let mut shown = Shown::default();
+    let mut shown = Shown {
+        fixed: masks.keys().cloned().collect(),
+        ..Shown::default()
+    };
     for (path, (file, writable)) in grants {
+        shown.grants.push((path.clone(), writable));
         shown.bind(file, writable, &path);
     }
     for (path, mask) in &masks {
@@ -155,6 +165,7 @@ pub fn show(command: &Command, home: &Path) -> Result<Shown, String> {
     }
     let folder = folder.unwrap_or_else(|| "/tmp".into());
     shown.add(&["--chdir".as_ref(), folder.as_ref()]);
+    shown.folder = folder;
     Ok(shown)
 }
 

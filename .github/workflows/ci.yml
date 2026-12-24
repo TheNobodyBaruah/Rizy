@@ -43,6 +43,15 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           bwrap --ro-bind / / --proc /proc --dev /dev --unshare-all true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rizy-vm
+          key: vm-${{ hashFiles('crates/harness-sandbox/machine-files.txt') }}
+      # Without /dev/kvm this fails, and so do the tests. They are never skipped.
+      - name: Set up virtual machines
+        run: |
+          sh scripts/vm-files.sh
+          sudo chmod 666 /dev/kvm
       # A new network namespace has only loopback, so a test that needs the internet fails.
       - name: Test with networking disabled
         run: |
@@ -53,6 +62,8 @@ jobs:
             exit 1
           fi
           cargo test --workspace --locked --offline
+          cargo test -p harness-sandbox --test machine --locked --offline -- \
+            --include-ignored --test-threads=4 --skip a_machine_can_reach_the_real_internet
           EOF
           sudo unshare --net sh -c \
             "ip link set lo up && exec sudo -u '$USER' env 'PATH=$PATH' 'HOME=$HOME' sh '$RUNNER_TEMP/test.sh'"

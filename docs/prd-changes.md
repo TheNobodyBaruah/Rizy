@@ -140,3 +140,30 @@ hosts = ["api.github.com", "huggingface.co"]
 variable = "HF_TOKEN"
 hosts = ["huggingface.co"]
 ```
+
+### 14. Files are copied into a virtual machine, not shared with it
+
+| | |
+| --- | --- |
+| **The PRD says** | A lightweight virtual machine for untrusted CPU workloads (FR-6.4). It does not say how files get in and out. |
+| **We do** | Before the program starts, the files it was granted are copied in. After it has ended, what it changed is copied back. If it is stopped, because its time is up for example, nothing is copied back. |
+| **Why** | Firecracker cannot share folders, which is one reason why it is hard to break out of. What comes back passes through the process sandbox, so even a machine that was taken over can change only the files that were granted for writing, and no `.env` or git hook. |
+| **The price** | At most 256 MB each way by default, and copying takes time. If you change a file while the program runs and the program changes it too, its version wins. A new file of yours is kept, even if the program removed its folder. If you cancel while results are being copied back, only some of them may arrive. |
+
+### 15. A virtual machine reaches only the hosts that its program asks for, and gets no real key
+
+| | |
+| --- | --- |
+| **The PRD says** | Sandboxes get placeholders, and a proxy swaps them (FR-6.6). Entry 7 added a switch with which you can show programs your real credentials. |
+| **We do** | A program in a machine names the hosts that it needs, and each must also be in your settings. It uses the same gate and gets placeholders only for keys of those hosts. The switch for real credentials does not apply. |
+| **Why** | These programs may be hostile, and one that has read a key can keep it. Most of them, such as a calculation, need no network at all. |
+| **The price** | Untrusted programs that insist on a real credentials file do not work. |
+
+### 16. Programs that need a graphics card are recognised, but refused
+
+| | |
+| --- | --- |
+| **The PRD says** | A sandboxed GPU runtime for GPU workloads, selected automatically when a job declares the need (FR-6.4). |
+| **We do** | The tier is selected automatically, but there is no such sandbox yet. So these programs are refused, and never run in a weaker one. |
+| **Why** | It needs hardware and drivers that we could not test with. Something untested would only look safe. |
+| **What is open** | The PRD's test that a GPU workload gets the device and nothing else. FR-6.4 is complete only when that passes. |

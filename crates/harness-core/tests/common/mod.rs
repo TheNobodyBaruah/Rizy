@@ -446,6 +446,7 @@ enum Behaviour {
 /// A sandbox that only pretends to run programs. `sleep` never ends by itself.
 pub struct Pretend {
     behaviour: Behaviour,
+    tier: Tier,
     programs: Log,
     stopped: Arc<AtomicBool>,
     /// What programs can see.
@@ -458,6 +459,7 @@ impl Pretend {
     fn new(behaviour: Behaviour) -> Self {
         Self {
             behaviour,
+            tier: Tier::Process,
             programs: Log::default(),
             stopped: Arc::default(),
             credentials: Vec::new(),
@@ -483,6 +485,11 @@ impl Pretend {
 
     pub fn stuck() -> Self {
         Self::new(Behaviour::Stuck)
+    }
+
+    /// The same, but of another kind.
+    pub fn of(self, tier: Tier) -> Self {
+        Self { tier, ..self }
     }
 
     /// What it was asked to run.
@@ -512,7 +519,7 @@ fn unavailable(reason: &str) -> SandboxError {
 
 impl Sandbox for Pretend {
     fn tier(&self) -> Tier {
-        Tier::Process
+        self.tier
     }
 
     fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>> {
@@ -533,7 +540,7 @@ impl Sandbox for Pretend {
         self.credentials.clone()
     }
 
-    fn hosts(&self) -> Vec<String> {
+    fn hosts(&self, _: &Command) -> Vec<String> {
         self.requests.iter().map(|one| one.host.clone()).collect()
     }
 

@@ -4,7 +4,7 @@ use crate::{CancellationToken, batch::Call};
 use harness_ext::{
     BoxFuture, Command, Ended, NoAccess, NotRun, ReachFiles, RunCommand, ToolOutput,
 };
-use harness_sandbox::{AuditLog, FenceError, Folder, Outbound, Recorder, Sandbox};
+use harness_sandbox::{AuditLog, FenceError, Folder, Outbound, Recorder, Sandbox, Tier};
 use harness_store::Database;
 use serde_json::{Value, json};
 use std::{
@@ -23,19 +23,37 @@ const IN_PROCESS: &str = "in_process";
 /// What an agent needs before any of its tools may run.
 #[derive(Clone)]
 pub struct Safety {
+    /// Checked before every call.
     sandbox: Arc<dyn Sandbox>,
+    /// For commands that need another tier.
+    others: Vec<Arc<dyn Sandbox>>,
     audit: Arc<dyn AuditLog>,
     folder: Option<Arc<dyn Folder>>,
 }
 
 impl Safety {
-    /// Runs commands in `sandbox` and writes every call to `audit`.
+    /// Runs commands in `sandbox`, as long as they need no other tier, and writes every call to
+    /// `audit`.
     pub fn new(sandbox: Arc<dyn Sandbox>, audit: Arc<dyn AuditLog>) -> Self {
         Self {
             sandbox,
+            others: Vec::new(),
             audit,
             folder: None,
         }
+    }
+
+    /// Adds a sandbox for commands that need its tier. Without one, they do not run.
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
+        self.others.push(sandbox);
+        self
+    }
+
+    /// The sandbox of exactly this tier.
+    fn sandbox(&self, tier: Tier) -> Option<&Arc<dyn Sandbox>> {
+        let mut all = std::iter::once(&self.sandbox).chain(&self.others);
+        all.find(|sandbox| sandbox.tier() == tier)
     }
 
     /// Lets tools use the files in `folder`. Without this they can use none.
@@ -187,7 +205,7 @@ impl Audited {
 
 impl Audited {
     /// Writes down what a program asks of the internet, before it is sent.
-    fn request(&self, request: &Outbound) -> Result<(), String> {
+    fn request(&self, tier: Tier, request: &Outbound) -> Result<(), String> {
         let mut detail = json!({ "method": request.method, "host": request.host });
         let action = match &request.refused {
             Some(reason) => {
@@ -199,7 +217,7 @@ impl Audited {
                 "request"
             }
         };
-        self.write(action, self.safety.sandbox.tier().as_str(), &detail)
+        self.write(action, tier.as_str(), &detail)
     }
 }
 
@@ -214,8 +232,8 @@ pub struct Guard {
 
 #[derive(Default)]
 struct Seen {
-    /// Whether the call has used the sandbox.
-    used: bool,
+    /// The weakest sandbox that the call has used.
+    used: Option<Tier>,
     /// The first reason why a command did not run.
     failed: Option<String>,
 }
@@ -246,23 +264,33 @@ impl Guard {
         if self.cancel.is_cancelled() {
             return Err(over());
         }
-        let sandbox = &audited.safety.sandbox;
+        let tier = Tier::of(&command);
+        let Some(sandbox) = audited.safety.sandbox(tier) else {
+            let reason = format!("the {tier} sandbox is not set up");
+            // It does not run either way, so a full disk changes nothing here.
+            let detail = json!({ "program": command.program, "reason": reason });
+            let _ = audited.write("command_refused", tier.as_str(), &detail);
+            return Err(self.failed(reason));
+        };
         // The program only: arguments can hold what the user pasted.
         let program = json!({
             "program": command.program,
             "credentials": sandbox.credentials(),
-            "hosts": sandbox.hosts(),
+            "hosts": sandbox.hosts(&command),
         });
         audited
-            .write("command", sandbox.tier().as_str(), &program)
+            .write("command", tier.as_str(), &program)
             .map_err(|error| self.failed(error))?;
-        self.seen().used = true;
+        {
+            let used = &mut self.seen().used;
+            *used = Some(used.map_or(tier, |before| before.min(tier)));
+        }
         // The program hears of a request that could not be written down, but might not say so.
         let unwritten = Arc::new(Mutex::new(None));
         let record: Recorder = {
             let (audited, unwritten) = (Arc::clone(audited), Arc::clone(&unwritten));
             Arc::new(move |request| {
-                audited.request(request).inspect_err(|error| {
+                audited.request(tier, request).inspect_err(|error| {
                     let mut unwritten = unwritten.lock().unwrap_or_else(PoisonError::into_inner);
                     unwritten.get_or_insert_with(|| error.clone());
                 })
@@ -326,10 +354,7 @@ impl Guard {
             let seen = self.seen();
             (seen.used, seen.failed.clone())
         };
-        let tier = match used {
-            true => audited.safety.sandbox.tier().as_str(),
-            false => IN_PROCESS,
-        };
+        let tier = used.map_or(IN_PROCESS, Tier::as_str);
         let output = match failed {
             Some(reason) => ToolOutput::error(format!("a command failed in its sandbox: {reason}")),
             None => output,

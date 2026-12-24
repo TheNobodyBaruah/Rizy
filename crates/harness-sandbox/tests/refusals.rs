@@ -189,3 +189,17 @@ async fn a_credential_that_is_turned_on_but_missing_is_reported() {
         assert!(error.to_string().contains(name), "{error}");
     }
 }
+
+/// Whoever calls it directly gets no weaker protection than the command asks for.
+#[tokio::test]
+async fn the_process_sandbox_refuses_what_belongs_into_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = with_script(&dir, "touch ran");
+    let untrusted = |command: &mut Command| command.untrusted = true;
+    let on_a_card = |command: &mut Command| command.gpu = true;
+    for need in [untrusted as fn(&mut Command), on_a_card] {
+        let mut command = Command::new("true");
+        need(&mut command);
+        assert_refused(&sandbox, command).await;
+    }
+}

@@ -5,18 +5,39 @@ use std::{fmt, fs::File, pin::Pin, sync::Arc};
 /// A boxed future, so [`Sandbox`] can be used as a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// How strongly a program is kept apart from the machine.
+/// How strongly a program is kept apart from the machine, the weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
     /// The operating system's own means, for trusted local work.
     Process,
-    /// A small virtual machine, for untrusted work.
-    MicroVm,
     /// A sandbox that hands over a graphics card and nothing else.
     Gpu,
+    /// A small virtual machine, for untrusted work.
+    MicroVm,
 }
 
 impl Tier {
+    /// The only tier in which this command may run. A virtual machine cannot use a graphics card,
+    /// so that need decides first.
+    #[must_use]
+    pub fn of(command: &Command) -> Self {
+        match (command.gpu, command.untrusted) {
+            (true, _) => Self::Gpu,
+            (false, true) => Self::MicroVm,
+            (false, false) => Self::Process,
+        }
+    }
+
+    /// Refuses a command that belongs into another tier.
+    pub(crate) fn admit(self, command: &Command) -> Result<(), SandboxError> {
+        let needed = Self::of(command);
+        if needed == self {
+            return Ok(());
+        }
+        let reason = format!("it needs the {needed} sandbox, not the {self} sandbox");
+        Err(SandboxError::Refused { reason })
+    }
+
     /// Its name in the audit log and in traces.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -89,8 +110,8 @@ pub trait Sandbox: Send + Sync {
     /// Starts and ends an empty sandbox, to find out whether that works right now.
     fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>>;
 
-    /// The hosts that programs can reach, for the audit log.
-    fn hosts(&self) -> Vec<String> {
+    /// The hosts that this program can reach, for the audit log.
+    fn hosts(&self, _: &Command) -> Vec<String> {
         Vec::new()
     }
 
