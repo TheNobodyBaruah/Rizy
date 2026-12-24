@@ -179,6 +179,13 @@ impl JobTool {
                 .parse()
                 .map_err(|_| format!("the input {name:?} is not the identifier of an artefact"))?;
             let record = self.archive.manifest.get(id).map_err(|e| e.to_string())?;
+            // The log and the results would tell this session what is in it.
+            if !DataClass::may_see(class, record.data_class) {
+                return Err(too_sensitive(
+                    &format!("the input {name:?}"),
+                    record.data_class,
+                ));
+            }
             spec.inputs.insert(name, record.content);
             parents.push(id);
         }
@@ -192,6 +199,7 @@ impl JobTool {
         }
         spec.expires_after = spec.expires_after.max(work.saturating_mul(2));
         spec.untrusted = true;
+        // No input is more sensitive than this.
         spec.data_class = class;
         spec.about = json!({ "parents": parents, "why": asked.why });
         self.jobs.submit(spec).await.map_err(|e| e.to_string())
@@ -204,11 +212,10 @@ impl JobTool {
             .parse()
             .map_err(|_| "this is not the identifier of a job")?;
         let job = self.jobs.status(id).map_err(|error| error.to_string())?;
-        let own = |class: Option<DataClass>| class.unwrap_or(DataClass::Public);
-        if own(job.spec.data_class) > own(class) {
-            let class = own(job.spec.data_class);
-            return Err(format!(
-                "the data of job {id} is {class}, which is more sensitive than this session"
+        if !DataClass::may_see(class, job.spec.data_class) {
+            return Err(too_sensitive(
+                &format!("the data of job {id}"),
+                job.spec.data_class,
             ));
         }
         Ok((id, job))
@@ -217,17 +224,18 @@ impl JobTool {
     async fn status(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, String> {
         let wait = arguments["wait_seconds"].as_u64().unwrap_or(0);
         let until = Instant::now() + Duration::from_secs(wait.min(LONGEST_WAIT));
-        let (id, chunks, state) = loop {
+        let (id, job) = loop {
             let (id, job) = self.find(&arguments, context.data_class())?;
             if matches!(job.state, JobState::Ended(_)) || Instant::now() >= until {
-                break (id, job.spec.chunks, job.state);
+                break (id, job);
             }
             tokio::select! {
-                () = context.cancelled() => break (id, job.spec.chunks, job.state),
+                () = context.cancelled() => break (id, job),
                 () = sleep(LOOK) => {}
             }
         };
-        let state = match state {
+        let chunks = job.spec.chunks;
+        let state = match job.state {
             JobState::Waiting => "is waiting to be started".into(),
             JobState::NeedsApproval {
                 question,
@@ -257,7 +265,10 @@ impl JobTool {
             "" => "It has written nothing yet.".into(),
             log => format!("The end of its log:\n{log}"),
         };
-        Ok(ToolOutput::text(format!("Job {id} {state}. {log}")))
+        let why = job.waits_because.map_or(String::new(), |why| {
+            format!(" It does not get on at the moment, but it is tried again by itself: {why}.")
+        });
+        Ok(ToolOutput::text(format!("Job {id} {state}.{why} {log}")))
     }
 
     /// The last part of a log.
@@ -322,6 +333,13 @@ impl JobTool {
         let (id, _) = self.find(arguments, class)?;
         self.jobs.cancel(id).map_err(|error| error.to_string())?;
         Ok(ToolOutput::text(format!("Job {id} will be stopped.")))
+    }
+}
+
+fn too_sensitive(what: &str, class: Option<DataClass>) -> String {
+    match class {
+        Some(class) => format!("{what} is {class}, which is more sensitive than this session"),
+        None => format!("nobody has said how sensitive {what} is, so this session may not use it"),
     }
 }
 

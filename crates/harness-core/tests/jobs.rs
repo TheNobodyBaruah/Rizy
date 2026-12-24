@@ -21,7 +21,10 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tempfile::TempDir;
@@ -33,6 +36,7 @@ struct Quick {
     ending: Option<Finished>,
     /// Chunks that end well before `ending` comes true.
     good: usize,
+    is_far: AtomicBool,
 }
 
 impl Backend for Quick {
@@ -41,7 +45,7 @@ impl Backend for Quick {
     }
 
     fn is_remote(&self) -> bool {
-        false
+        self.is_far.load(Ordering::SeqCst)
     }
 
     fn poll_every(&self) -> Duration {
@@ -52,8 +56,8 @@ impl Backend for Quick {
         Ok(())
     }
 
-    fn price(&self, _: &JobSpec) -> Price {
-        Price::Free
+    fn price<'a>(&'a self, _: &'a JobSpec) -> BoxFuture<'a, Result<Price, BackendError>> {
+        Box::pin(async { Ok(Price::Free) })
     }
 
     fn place(&self, _: &JobSpec) -> Value {
@@ -114,6 +118,7 @@ impl Lab {
             specs: Mutex::default(),
             ending,
             good,
+            is_far: AtomicBool::new(false),
         });
         Self::with(dir, "quick", quick.clone(), quick)
     }
@@ -187,11 +192,16 @@ impl Lab {
     }
 
     fn raw(&self, content: &[u8]) -> ContentHash {
+        self.classified(content, None)
+    }
+
+    fn classified(&self, content: &[u8], data_class: Option<DataClass>) -> ContentHash {
         let content = self.archive.content.put(content).unwrap();
         let from = "the user".into();
         let record = Record {
             content,
             parents: vec![],
+            data_class,
             origin: Origin::Source { from },
         };
         let manifest = &self.archive.manifest;
@@ -224,7 +234,7 @@ fn artefact_in(said: &str) -> ContentHash {
 #[tokio::test]
 async fn an_agent_submits_a_job_and_another_one_collects_the_result() {
     let lab = Lab::new(None);
-    let raw = lab.raw(b"start here");
+    let raw = lab.classified(b"start here", Some(DataClass::Public));
     let class = Some(DataClass::Internal);
     let submit = request(&json!({ "start": raw.to_string() }));
     let said = lab.agent(class, ("job_submit", submit)).await;
@@ -562,6 +572,108 @@ async fn finished_chunks_of_a_failed_job_can_be_collected() {
 }
 
 /// Otherwise a session without protection, which may use a cloud model, could read them.
+/// Its log and its results would tell the session what is in them.
+#[tokio::test]
+async fn a_session_cannot_use_inputs_more_sensitive_than_itself() {
+    let lab = Lab::new(None);
+    let secret = lab.classified(b"secret", Some(DataClass::Proprietary));
+    let submit = || {
+        (
+            "job_submit",
+            request(&json!({ "start": secret.to_string() })),
+        )
+    };
+    for class in [None, Some(DataClass::Public), Some(DataClass::Internal)] {
+        let said = lab.agent(class, submit()).await;
+        assert!(said.starts_with("error: "), "{class:?}: {said}");
+        assert!(said.contains("proprietary"), "{class:?}: {said}");
+    }
+    let said = lab.agent(Some(DataClass::Proprietary), submit()).await;
+    let job = job_in(&said);
+    assert!(said.contains("Submitted"), "{said}");
+    let said = lab.agent(None, ("job_status", json!({ "job": job }))).await;
+    assert!(said.contains("proprietary"), "{said}");
+    // What nobody has classified could be anything.
+    let unknown = lab.raw(b"unknown").to_string();
+    let submit = || ("job_submit", request(&json!({ "start": unknown })));
+    let said = lab.agent(Some(DataClass::Internal), submit()).await;
+    assert!(said.contains("nobody has said"), "{said}");
+    let job = job_in(&lab.agent(None, submit()).await);
+    let said = lab.agent(
+        Some(DataClass::Public),
+        ("job_status", json!({ "job": job })),
+    );
+    assert!(said.await.contains("nobody has said"));
+}
+
+#[tokio::test]
+async fn only_data_known_to_be_harmless_leaves_this_computer() {
+    use DataClass::*;
+    let lab = Lab::new(None);
+    lab.quick.is_far.store(true, Ordering::SeqCst);
+    for (input, session, may_leave) in [
+        (Some(Public), Some(Public), true),
+        (Some(Public), Some(Internal), true),
+        (Some(Public), None, false),
+        (None, Some(Public), false),
+        (Some(Public), Some(Proprietary), false),
+        (Some(Proprietary), Some(Proprietary), false),
+    ] {
+        let raw = lab.classified(format!("{input:?}").as_bytes(), input);
+        let submit = request(&json!({ "start": raw.to_string() }));
+        let said = lab.agent(session, ("job_submit", submit)).await;
+        assert_eq!(
+            said.contains("Submitted"),
+            may_leave,
+            "{input:?} in {session:?}: {said}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn what_a_job_makes_is_as_sensitive_as_its_inputs() {
+    let lab = Lab::new(None);
+    let working = tokio::spawn(lab.jobs.clone().work());
+    for (input, session, reader, result) in [
+        (
+            Some(DataClass::Internal),
+            Some(DataClass::Internal),
+            Some(DataClass::Proprietary),
+            Some(DataClass::Proprietary),
+        ),
+        (
+            Some(DataClass::Public),
+            Some(DataClass::Internal),
+            Some(DataClass::Internal),
+            Some(DataClass::Internal),
+        ),
+        (
+            Some(DataClass::Public),
+            Some(DataClass::Public),
+            Some(DataClass::Public),
+            Some(DataClass::Public),
+        ),
+        // Nobody knows what was in the arguments.
+        (Some(DataClass::Public), None, None, None),
+        (None, None, None, None),
+    ] {
+        let raw = lab.classified(format!("{input:?}").as_bytes(), input);
+        let submit = request(&json!({ "start": raw.to_string() }));
+        let job = job_in(&lab.agent(session, ("job_submit", submit)).await);
+        let wait = json!({ "job": job, "wait_seconds": 60 });
+        lab.agent(reader, ("job_status", wait)).await;
+        let said = lab
+            .agent(reader, ("job_result", json!({ "job": job })))
+            .await;
+        let record = lab.archive.manifest.get(artefact_in(&said)).unwrap();
+        assert_eq!(
+            record.data_class, result,
+            "{input:?} in {session:?}, read by {reader:?}"
+        );
+    }
+    working.abort();
+}
+
 #[tokio::test]
 async fn jobs_with_more_sensitive_data_are_out_of_reach() {
     let lab = Lab::new(None);
@@ -682,6 +794,7 @@ fn real_lab() -> Lab {
         specs: Mutex::default(),
         ending: None,
         good: 0,
+        is_far: AtomicBool::new(false),
     });
     Lab::with(dir, "local", Arc::new(local), quick)
 }

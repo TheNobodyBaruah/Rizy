@@ -371,3 +371,22 @@ async fn the_log_can_be_followed() {
     assert_eq!(jobs.log(id, 4).unwrap(), b"two\n");
     assert_eq!(jobs.log(id, 99).unwrap(), b"");
 }
+
+/// A service would take many attempts in a row for an attack.
+#[tokio::test]
+async fn the_pauses_between_failed_starts_grow() {
+    let site = Site::new();
+    let mut cloud = Cloud::new(site.content.clone());
+    cloud.breaks = |number| number < 6;
+    let cloud = Arc::new(cloud);
+    let end = run(&site.jobs_with(cloud.clone()), spec("true")).await;
+    assert_eq!(end.ending, Ending::Succeeded);
+    let asked = cloud.asked.lock().unwrap();
+    let pauses: Vec<_> = asked.windows(2).map(|two| two[1] - two[0]).collect();
+    assert_eq!(pauses.len(), 5);
+    // It starts with 20 ms.
+    for (number, pause) in pauses.iter().enumerate() {
+        let least = Duration::from_millis(20 << number);
+        assert!(*pause >= least, "{number}: {pauses:?}");
+    }
+}

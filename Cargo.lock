@@ -1787,6 +1787,7 @@ dependencies = [
 name = "harness-compute"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "harness-layering",
  "harness-sandbox",
  "harness-store",

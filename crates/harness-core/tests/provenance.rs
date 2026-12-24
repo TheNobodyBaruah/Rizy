@@ -47,6 +47,7 @@ async fn a_result_names_the_model_and_turn_that_asked_for_it() {
     let raw = Record {
         content,
         parents: vec![],
+        data_class: None,
         origin,
     };
     let raw = archive.manifest.add(&raw, &archive.content).unwrap();
@@ -152,4 +153,43 @@ async fn what_a_failed_call_made_is_not_recorded() {
             .count(),
         0
     );
+}
+
+/// Otherwise something secret would be published under another name.
+#[tokio::test]
+async fn a_result_is_as_sensitive_as_what_it_was_made_from() {
+    use harness_store::DataClass::{self, *};
+    for (parent, session, result) in [
+        (Some(Public), Some(Public), Some(Public)),
+        (Some(Internal), Some(Public), Some(Internal)),
+        (Some(Proprietary), Some(Public), Some(Proprietary)),
+        (Some(Public), Some(Proprietary), Some(Proprietary)),
+        (Some(Proprietary), None, Some(Proprietary)),
+        (None, Some(Public), None),
+        (Some(Public), None, None),
+    ] {
+        let _: Option<DataClass> = result;
+        let (_dir, archive) = archive();
+        let raw = Record {
+            content: archive.content.put(b"assay").unwrap(),
+            parents: vec![],
+            data_class: parent,
+            origin: Origin::Source {
+                from: "the user".into(),
+            },
+        };
+        let raw = archive.manifest.add(&raw, &archive.content).unwrap();
+        let (tools, kept) = (vec![maker(&archive, raw)], archive.clone());
+        let steps = vec![Step::Calls(vec![("rank", n(1))])];
+        let mut rig = rig_with(steps, tools, "", |config| {
+            config.archive = Some(kept);
+            config.data_class = session;
+        });
+        assert_eq!(rig.run("go").await, Outcome::Done);
+        let said = last_result(&rig);
+        let id = said.split("[artefact ").nth(1).expect(&said);
+        let id = id.strip_suffix(']').unwrap().parse().unwrap();
+        let record = archive.manifest.get(id).unwrap();
+        assert_eq!(record.data_class, result, "{parent:?} in {session:?}");
+    }
 }

@@ -1,5 +1,5 @@
 use crate::{ContentStore, StoreError, content::place, error::io_error, session::create_folder};
-use harness_types::{ContentHash, Id};
+use harness_types::{ContentHash, DataClass, Id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -18,6 +18,9 @@ pub struct Record {
     pub content: ContentHash,
     /// The records of what it was made from.
     pub parents: Vec<ContentHash>,
+    /// How sensitive it is, with all that it was made from. `None` if nobody knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_class: Option<DataClass>,
     /// How it came about.
     pub origin: Origin,
 }

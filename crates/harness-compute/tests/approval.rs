@@ -8,7 +8,11 @@ use common::*;
 use harness_compute::{AskAbove, Ending, JobSpec, JobState, Jobs, Price, Question};
 use harness_store::Id;
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::time::{sleep, timeout};
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -478,4 +482,72 @@ async fn a_job_that_has_begun_is_asked_about_if_the_limit_is_lowered() {
     assert!(cloud.is_empty(), "something still runs");
     site.approver().decide(asked.id, true).unwrap();
     assert_eq!(finish(&jobs, id).await.ending, Ending::Succeeded);
+}
+
+/// The yes was for work, not for asking whether there is a free computer.
+#[tokio::test]
+async fn a_start_that_did_not_happen_uses_up_no_approval_and_costs_nothing() {
+    let site = Site::new();
+    let cloud = cloud(&site, Price::Unknown, |_| false);
+    cloud.is_full.store(6, Ordering::SeqCst);
+    let jobs = site.jobs_with(cloud.clone());
+    let id = jobs.submit(script("sleep 1")).await.unwrap();
+    let asked = question(&jobs, id).unwrap();
+    assert!(asked.expense.launches < 6, "{asked:?}");
+    site.approver().decide(asked.id, true).unwrap();
+    let waits = async {
+        loop {
+            let status = jobs.status(id).unwrap();
+            assert!(!matches!(status.state, JobState::Ended(_)), "{status:?}");
+            if let Some(reason) = status.waits_because {
+                assert_eq!(status.state, JobState::Waiting);
+                return reason;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let reason = tokio::select! {
+        reason = waits => reason,
+        stopped = Arc::clone(&jobs).work() => panic!("{stopped:?}"),
+    };
+    assert_eq!(reason, "all computers are taken");
+    // As soon as it runs, this is not true any more.
+    let runs = async {
+        loop {
+            let status = jobs.status(id).unwrap();
+            if let JobState::Running { launches, .. } = status.state {
+                assert_eq!(launches, 1);
+                if status.waits_because.is_none() {
+                    return;
+                }
+            }
+            assert!(!matches!(status.state, JobState::Ended(_)), "{status:?}");
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        () = runs => {}
+        stopped = Arc::clone(&jobs).work() => panic!("{stopped:?}"),
+    }
+    let end = finish(&jobs, id).await;
+    assert_eq!((end.ending, end.launches), (Ending::Succeeded, 1));
+    assert_eq!(cloud.is_full.load(Ordering::SeqCst), 0);
+    assert_eq!(jobs.status(id).unwrap().waits_because, None);
+    assert_eq!(jobs.decisions(id).unwrap().len(), 1, "it asked again");
+}
+
+#[tokio::test]
+async fn a_start_that_did_not_happen_is_not_booked() {
+    let site = Site::new();
+    let price = Price::AtMost { micro_usd: 1000 };
+    let cloud = cloud(&site, price, |_| false);
+    cloud.is_full.store(3, Ordering::SeqCst);
+    let jobs = site.jobs_with(cloud);
+    let id = jobs.submit(spec("true")).await.unwrap();
+    let asked = question(&jobs, id).unwrap();
+    assert_eq!(asked.expense.micro_usd, Some(1000));
+    site.approver().decide(asked.id, true).unwrap();
+    // It would ask again if more than that was spent.
+    let end = finish(&jobs, id).await;
+    assert_eq!((end.ending, end.launches), (Ending::Succeeded, 1));
 }

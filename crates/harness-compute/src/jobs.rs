@@ -28,6 +28,9 @@ use tokio::{
 /// How often to look for new jobs, and whether one was cancelled.
 const NOTICE: Duration = Duration::from_millis(500);
 
+/// The longest pause between two attempts to get a computer.
+const LONGEST_PAUSE: Duration = Duration::from_secs(15 * 60);
+
 /// Bytes that one call returns of a log.
 const PART: u64 = 1 << 20;
 
@@ -64,8 +67,9 @@ pub enum SubmitError {
     Refused(String),
     /// Its data may not leave this computer.
     #[error(
-        "the job was refused: its data is proprietary, and {backend} is not on this computer. The \
-         data class decides that, not the job"
+        "the job was refused: its data is proprietary, or nobody has said how sensitive it is, and \
+         {backend} is not on this computer. The data class of the session and of the inputs decides \
+         that, not the job"
     )]
     Protected {
         /// Where it would have run.
@@ -156,6 +160,8 @@ pub struct JobStatus {
     pub state: JobState,
     /// What the next chunk continues from, or the last state if it is over.
     pub checkpoint: Option<ContentHash>,
+    /// Why it does not get on at the moment, for the user. It is tried again by itself.
+    pub waits_because: Option<String>,
 }
 
 /// What the database keeps of a job from the start.
@@ -179,6 +185,10 @@ impl Submitted {
 struct Progress {
     /// The latest start, written down before it happens. 0 means none.
     launch: u32,
+    /// How many of them did not happen, because there was no free computer.
+    not_started: u32,
+    /// Why it does not get on at the moment.
+    waits_because: Option<String>,
     /// The most that all starts together have cost, in millionths of a US dollar.
     spent_micro_usd: u64,
     /// Whether there was a start that nobody knows the price of, so that the sum is too low.
@@ -203,9 +213,14 @@ struct Progress {
 }
 
 impl Progress {
+    /// How often the program was started.
+    fn launches(&self) -> u32 {
+        self.launch.saturating_sub(self.not_started)
+    }
+
     fn spent(&self) -> Spent {
         Spent {
-            launches: self.launch,
+            launches: self.launches(),
             chunks: self.chunks,
             micro_usd: (!self.is_spent_unknown).then_some(self.spent_micro_usd),
         }
@@ -264,7 +279,9 @@ impl Jobs {
         let backend = backend
             .ok_or_else(|| SubmitError::Refused(format!("there is no backend called {name}")))?;
         spec.check().map_err(SubmitError::Refused)?;
-        if backend.is_remote() && spec.data_class >= Some(DataClass::Proprietary) {
+        if !backend.takes_private()
+            && !matches!(spec.data_class, Some(class) if class < DataClass::Proprietary)
+        {
             let backend = name.clone();
             return Err(SubmitError::Protected { backend });
         }
@@ -275,7 +292,13 @@ impl Jobs {
             hashes.try_for_each(|hash| content.file(*hash).map(drop))
         })
         .await?;
-        let (spent, price) = (Progress::default().spent(), backend.price(&spec));
+        let price = match backend.price(&spec).await {
+            Ok(price) => price,
+            Err(BackendError::Refused(reason)) => return Err(SubmitError::Refused(reason)),
+            // Then the user is asked, as it could cost something.
+            Err(BackendError::Later(_) | BackendError::Busy(_)) => Price::Unknown,
+        };
+        let spent = Progress::default().spent();
         let expense = spent
             .must_ask(&spec, price, self.settings.ask_above, None)
             .then(|| spent.expense(&spec, price));
@@ -328,9 +351,9 @@ impl Jobs {
                 question: Question::read(question)?,
                 finished_chunks: progress.chunks,
             },
-            None if progress.launch == 0 => JobState::Waiting,
+            None if progress.launches() == 0 => JobState::Waiting,
             None => JobState::Running {
-                launches: progress.launch,
+                launches: progress.launches(),
                 finished_chunks: progress.chunks,
             },
         };
@@ -338,6 +361,7 @@ impl Jobs {
             spec: submitted.spec,
             state,
             checkpoint: progress.checkpoint,
+            waits_because: progress.waits_because,
         })
     }
 
@@ -521,6 +545,9 @@ impl Held {
         self.place = backend.place(&spec);
         let nothing = BTreeMap::new;
         let mut next_look = Instant::now();
+        // Starts that come to nothing are repeated less and less often.
+        let mut pause = backend.poll_every();
+        let mut next_start = Instant::now();
         loop {
             self.renew()?;
             let is_cancelled = jobs
@@ -543,8 +570,8 @@ impl Held {
                     // Before the next chunk starts, nothing may be left of the last one.
                     Some(id) if self.progress.is_collected => {
                         match self.keeping(backend.clear(id)).await? {
-                            Err(BackendError::Later(reason)) => Err(BackendError::Later(reason)),
                             Ok(()) | Err(BackendError::Refused(_)) => Ok(nothing_there),
+                            Err(later) => Err(later),
                         }
                     }
                     Some(id) => {
@@ -555,12 +582,19 @@ impl Held {
                     None => Ok(nothing_there),
                 };
                 match look {
-                    Err(BackendError::Later(_)) => {}
+                    Err(BackendError::Later(reason) | BackendError::Busy(reason)) => {
+                        self.wait_because(Some(reason))?;
+                    }
                     Err(BackendError::Refused(reason)) => {
                         return self.end(Ending::Failed { reason }, nothing()).await;
                     }
                     Ok(Look { log, state }) => {
                         self.keep_log(&log);
+                        if state != State::Missing {
+                            self.wait_because(None)?;
+                            pause = backend.poll_every();
+                            next_start = Instant::now();
+                        }
                         match state {
                             State::Missing => {
                                 if std::mem::take(&mut self.was_seen) {
@@ -573,7 +607,22 @@ impl Held {
                                     );
                                     return self.end(Ending::Failed { reason }, nothing()).await;
                                 }
-                                let price = backend.price(&spec);
+                                if Instant::now() < next_start {
+                                    next_look = next_start;
+                                    continue;
+                                }
+                                let price = match self.keeping(backend.price(&spec)).await? {
+                                    Ok(price) => price,
+                                    // The user can still change whatever it is.
+                                    Err(
+                                        BackendError::Refused(reason)
+                                        | BackendError::Later(reason)
+                                        | BackendError::Busy(reason),
+                                    ) => {
+                                        self.wait_because(Some(reason))?;
+                                        continue;
+                                    }
+                                };
                                 match self.permission(&spec, price)? {
                                     Permission::Given => {}
                                     Permission::Refused => {
@@ -595,6 +644,8 @@ impl Held {
                                 if let Err(reason) = self.launch(&spec, price).await? {
                                     return self.end(Ending::Failed { reason }, nothing()).await;
                                 }
+                                next_start = Instant::now() + pause;
+                                pause = LONGEST_PAUSE.min(pause * 2);
                             }
                             State::Running => self.was_seen = true,
                             // There can be more of the log.
@@ -752,6 +803,7 @@ impl Held {
         spec: &Arc<JobSpec>,
         price: Price,
     ) -> Result<Result<(), String>, StoreError> {
+        let before = self.progress.clone();
         self.progress.log_start = self.log_length();
         self.progress.launch += 1;
         // Before the start, so that a crash cannot hide what it cost.
@@ -780,12 +832,39 @@ impl Held {
         Ok(match self.keeping(backend.launch(launch)).await? {
             Ok(()) => {
                 self.was_seen = true;
+                self.wait_because(None)?;
                 Ok(())
             }
-            // The next look finds nothing, and it is started again.
-            Err(BackendError::Later(_)) => Ok(()),
+            // The next look finds out whether something was started.
+            Err(BackendError::Later(reason)) => {
+                self.wait_because(Some(reason))?;
+                Ok(())
+            }
+            Err(BackendError::Busy(reason)) => {
+                // As if it had never been tried, except that its number is used up.
+                self.progress = Progress {
+                    launch: number,
+                    not_started: before.not_started + 1,
+                    waits_because: Some(reason),
+                    ..before
+                };
+                self.save()?;
+                if let Err(error) = self.write("job_not_started", json!({})) {
+                    return Ok(Err(error));
+                }
+                Ok(())
+            }
             Err(BackendError::Refused(reason)) => Err(reason),
         })
+    }
+
+    /// Lets the user see why it does not get on, or that it does again.
+    fn wait_because(&mut self, reason: Option<String>) -> Result<(), StoreError> {
+        if self.progress.waits_because == reason {
+            return Ok(());
+        }
+        self.progress.waits_because = reason;
+        self.save()
     }
 
     /// Writes down how the job ended, and then cleans up.
@@ -812,7 +891,7 @@ impl Held {
             outputs: all,
             log,
             log_lost: self.progress.log_lost.clone(),
-            launches: self.progress.launch,
+            launches: self.progress.launches(),
             finished_chunks: self.progress.chunks,
             backend: self.backend.name().into(),
             place: self.place.clone(),
@@ -824,6 +903,7 @@ impl Held {
             end.ending = Ending::Failed { reason };
         }
         self.progress.end = Some(end);
+        self.progress.waits_because = None;
         self.save()?;
         self.conclude().await
     }
@@ -832,11 +912,15 @@ impl Held {
     async fn conclude(mut self) -> Result<(), StoreError> {
         let backend = Arc::clone(&self.backend);
         if let Some(id) = self.launch_id() {
-            while let Err(BackendError::Later(_)) = self.keeping(backend.clear(id)).await? {
+            while let Err(BackendError::Later(reason) | BackendError::Busy(reason)) =
+                self.keeping(backend.clear(id)).await?
+            {
                 // It may still run, so the job stays open until this works.
+                self.wait_because(Some(reason))?;
                 self.keeping(sleep(backend.poll_every())).await?;
             }
         }
+        self.wait_because(None)?;
         let end = serde_json::to_value(&self.progress.end)?;
         self.jobs.database.finish_job(&self.lease, &end)
     }

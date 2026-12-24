@@ -6,6 +6,8 @@
 
 mod approval;
 mod backend;
+#[cfg(target_os = "linux")]
+mod colab;
 mod jobs;
 #[cfg(target_os = "linux")]
 mod local;
@@ -13,6 +15,8 @@ mod spec;
 
 pub use approval::{Approver, AskAbove, DecideError, Expense, Price, Question};
 pub use backend::{Backend, BackendError, Finished, Launch, LaunchId, Look, State};
+#[cfg(target_os = "linux")]
+pub use colab::Colab;
 pub use harness_sandbox::BoxFuture;
 pub use jobs::{Ending, JobEnd, JobState, JobStatus, Jobs, Settings, SubmitError};
 #[cfg(target_os = "linux")]

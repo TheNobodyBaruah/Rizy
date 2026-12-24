@@ -237,8 +237,8 @@ impl Backend for Local {
         Ok(())
     }
 
-    fn price(&self, _: &JobSpec) -> Price {
-        Price::Free
+    fn price<'a>(&'a self, _: &'a JobSpec) -> BoxFuture<'a, Result<Price, BackendError>> {
+        Box::pin(async { Ok(Price::Free) })
     }
 
     fn place(&self, spec: &JobSpec) -> Value {
@@ -276,11 +276,11 @@ impl Backend for Local {
 
 /// The right to run a job. A program that is just being started has a copy of all open files for a
 /// moment, so closing ours is not enough to give the right back.
-struct Lock(File);
+pub struct Lock(pub File);
 
 impl Lock {
     /// Takes the lock on the file at `path`, unless someone else has it.
-    fn take(file: File, path: &Path) -> io::Result<Option<Self>> {
+    pub fn take(file: File, path: &Path) -> io::Result<Option<Self>> {
         match file.try_lock() {
             // Whoever had it before may have deleted the file. Then this lock protects nothing,
             // because others would lock a new one.

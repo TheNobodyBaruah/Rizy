@@ -33,6 +33,10 @@ pub enum BackendError {
     /// Not at the moment, such as without a connection. It is asked again.
     #[error("not at the moment: {0}")]
     Later(String),
+    /// Only from [`Backend::launch`]: there is no free computer at the moment. Nothing was started
+    /// and nothing costs, for certain. It is tried again.
+    #[error("not at the moment: {0}")]
+    Busy(String),
 }
 
 /// How a launch is doing.
@@ -86,6 +90,12 @@ pub trait Backend: Send + Sync {
     /// Whether a job's data leaves this computer.
     fn is_remote(&self) -> bool;
 
+    /// Whether it may get data that is proprietary or that nobody has classified. Elsewhere, only the
+    /// user can allow that.
+    fn takes_private(&self) -> bool {
+        !self.is_remote()
+    }
+
     /// How often to look at a launch.
     fn poll_every(&self) -> Duration;
 
@@ -96,8 +106,8 @@ pub trait Backend: Send + Sync {
     fn accept(&self, spec: &JobSpec) -> Result<(), String>;
 
     /// The most that one launch of this costs. If that is not certain, it must be
-    /// [`Price::Unknown`], never a guess.
-    fn price(&self, spec: &JobSpec) -> Price;
+    /// [`Price::Unknown`], never a guess. It is asked right before each launch.
+    fn price<'a>(&'a self, spec: &'a JobSpec) -> BoxFuture<'a, Result<Price, BackendError>>;
 
     /// Where and how protected it would run, for the audit log. It must contain `sandbox_tier`.
     fn place(&self, spec: &JobSpec) -> Value;

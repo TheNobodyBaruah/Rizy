@@ -130,3 +130,31 @@ fn credential_headers_are_recognised_by_name() {
     }
     assert!(!secrets::is_sensitive_header("content-type"));
 }
+
+#[test]
+fn a_session_sees_no_more_than_its_class_allows() {
+    use harness_types::DataClass::{self, *};
+    let all = [None, Some(Public), Some(Internal), Some(Proprietary)];
+    let seen = |own| all.map(|data| DataClass::may_see(own, data));
+    assert_eq!(seen(None), [true, true, false, false]);
+    assert_eq!(seen(Some(Public)), [false, true, false, false]);
+    assert_eq!(seen(Some(Internal)), [false, true, true, false]);
+    assert_eq!(seen(Some(Proprietary)), [true; 4]);
+}
+
+#[test]
+fn a_mix_is_as_sensitive_as_its_most_sensitive_part() {
+    use harness_types::DataClass::{self, *};
+    for (parts, whole) in [
+        (vec![Some(Public)], Some(Public)),
+        (vec![Some(Public), Some(Internal)], Some(Internal)),
+        (
+            vec![Some(Internal), Some(Proprietary), None],
+            Some(Proprietary),
+        ),
+        (vec![Some(Internal), None], None),
+        (vec![], None),
+    ] {
+        assert_eq!(DataClass::of_all(parts.clone()), whole, "{parts:?}");
+    }
+}

@@ -27,24 +27,34 @@ enum Where {
     Open,
     /// The service that pretends to be far away.
     Cloud,
+    /// Colab, with a program that pretends to be `colab`.
+    Colab,
 }
 
 struct Stage {
     site: Site,
     place: Where,
     cloud: Arc<Cloud>,
+    world: World,
 }
 
 impl Stage {
     fn new(place: Where) -> Self {
         let site = Site::new();
         let cloud = Arc::new(Cloud::new(site.content.clone()));
-        Self { site, place, cloud }
+        let world = World::new();
+        Self {
+            site,
+            place,
+            cloud,
+            world,
+        }
     }
 
     fn backend(&self) -> Arc<dyn Backend> {
         let sandbox: Arc<dyn Sandbox> = match self.place {
             Where::Cloud => return self.cloud.clone(),
+            Where::Colab => return Arc::new(self.world.colab(&self.site)),
             Where::Open => Arc::new(Open),
             Where::Local => {
                 let mut sandbox = ProcessSandbox::new(&self.site.dir.path().join("home"));
@@ -284,4 +294,4 @@ macro_rules! suites {
     };
 }
 
-suites! { local: Local, open: Open, cloud: Cloud }
+suites! { local: Local, open: Open, cloud: Cloud, colab: Colab }

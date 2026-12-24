@@ -75,7 +75,9 @@ pub struct JobSpec {
     /// what earlier ones wrote. Outputs are kept for each chunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunks: Option<u32>,
-    /// How sensitive it is. Proprietary data does not leave this computer.
+    /// How sensitive it is, inputs included. Proprietary data does not leave this computer
+    /// unless the user has allowed it for the backend, and neither does data of which nobody knows it
+    /// (`None`).
     pub data_class: Option<DataClass>,
     /// Whether the program could be hostile, such as code from a stranger or a model.
     pub untrusted: bool,

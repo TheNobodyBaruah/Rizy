@@ -61,9 +61,14 @@ fn add(
     asked: Asked<'_>,
     artefact: &Artefact,
 ) -> Result<ContentHash, StoreError> {
+    let mut classes = vec![asked.data_class];
+    for parent in &artefact.parents {
+        classes.push(archive.manifest.get(*parent)?.data_class);
+    }
     let record = Record {
         content: artefact.content,
         parents: artefact.parents.clone(),
+        data_class: DataClass::of_all(classes),
         origin: Origin::Tool {
             tool: tool.into(),
             version: version.into(),
