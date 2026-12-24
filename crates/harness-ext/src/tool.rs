@@ -68,6 +68,19 @@ pub struct ToolOutput {
     /// What the call made, already in the content store. The agent records where each came from
     /// and tells the model its identifier. Nothing is recorded for a failed call.
     pub artefacts: Vec<Artefact>,
+    /// What the user has decided, if the call learned about it. It goes into the trace even if the
+    /// call fails.
+    pub decisions: Vec<Decision>,
+}
+
+/// An answer by the user, for the record. Writing one down here allows nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decision {
+    /// The kind of action, as a fixed word. It is recorded at all levels, so it must not say
+    /// anything about the work.
+    pub action: &'static str,
+    /// Whether it was a yes.
+    pub granted: bool,
 }
 
 /// Something a tool made that others can build on.
@@ -91,6 +104,7 @@ impl ToolOutput {
             is_error: false,
             finishes: false,
             artefacts: Vec::new(),
+            decisions: Vec::new(),
         }
     }
 

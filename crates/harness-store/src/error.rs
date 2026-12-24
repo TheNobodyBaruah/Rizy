@@ -47,6 +47,9 @@ pub enum StoreError {
     /// There is no such job.
     #[error("there is no job {0}")]
     UnknownJob(Id),
+    /// There is no such question, or it is not open any more.
+    #[error("there is no open question {0}")]
+    NoSuchQuestion(Id),
     /// The data has no representation in the file.
     #[error("this cannot be stored: {0}")]
     Unstorable(#[from] serde_json::Error),

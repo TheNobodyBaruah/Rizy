@@ -18,8 +18,8 @@ Written on 2026-12-24, last changed in phase 5. This is the overview: the reason
 | 4 Safety, part 3: the network gate | FR-6.6 | merged, pull request 9 |
 | 4 Safety, part 4: virtual machines | FR-6.4, without graphics cards | merged, pull request 10 |
 | 5 Compute fabric, part 1: jobs on this computer | FR-7.1, 7.2 | merged, pull request 11 |
-| 5 Compute fabric, part 2: chunks and checkpoints, the parity suite | FR-7.3, start of 7.6 | on `phase-5-checkpoints` |
-| 5 Compute fabric, part 3: asking before spending | FR-7.5 | planned |
+| 5 Compute fabric, part 2: chunks and checkpoints, the parity suite | FR-7.3, start of 7.6 | merged, pull request 12 |
+| 5 Compute fabric, part 3: asking before spending | FR-7.5 | on `phase-5-approval` |
 | 5 Compute fabric, part 4: Google Colab | FR-7.4 | planned |
 | 5 Compute fabric, part 5: one paid service or a cluster | rest of FR-7.4 and 7.6 | planned, the user chooses which |
 | Sandbox for graphics cards | the rest of FR-6.4 | open; programs that need one are refused |
@@ -53,6 +53,7 @@ the interfaces come in phase 7.
 - Sandboxed programs see no real credentials unless the user turns single ones on. Off is the default.
 - There is no real GPU sandbox until there is a machine to test it on. GPU jobs are refused.
 - Phase 5 is split into five pull requests. Asking before spending comes before anything that can cost money.
+- Jobs that cost anything at all, or that can take more than an hour, need the user's yes. Both limits can be changed.
 - Jobs with proprietary data never leave this computer.
 - The Anthropic adapter stays marked as untested against the real service.
 
@@ -69,6 +70,7 @@ the interfaces come in phase 7.
 | Recording | Off by default. A project can only lower the level. A prompt that cannot be recorded is not sent. | [0007](adr/0007-traces.md) |
 | Sandboxes | Without a working sandbox no tool runs. The core decides that, not the tool. | [0008](adr/0008-sandboxes.md) |
 | Jobs | Written down before they start, and owned by one process at a time. Where they run is a setting, not part of the job. | [0009](adr/0009-jobs.md) |
+| Approval | Checked before every start of a job. A yes covers an amount. Only interfaces can give it, never an agent, and silence is never a yes. | [0009](adr/0009-jobs.md) |
 
 Published trace formats in `docs/schemas/` and their fixtures never change. A change needs a new
 version with its own files. CI checks this on pull requests.
@@ -102,7 +104,10 @@ version with its own files. CI checks this on pull requests.
 - **Budgets.** Totals are not kept when the program ends.
 - **Queued messages.** Not stored until they are delivered.
 - **Audit log.** Lowering a session's data class is noted in the session file only.
-- **Recording.** Nothing fills in approvals or oracle verdicts yet.
+- **Recording.** Nothing fills in oracle verdicts yet.
+- **Approvals.** No command shows the questions or answers them before phase 7, so jobs above the limits only wait.
+  The limits cannot be set in a file yet. When they can, a project must not be able to raise them. They hold for each
+  job, not for all together, and what jobs cost does not count towards the budgets.
 - **Audit log.** It is signed, but no command checks the signatures yet (`Database::verify_audit`).
 - **Sandbox tests with cgroups.** Not run since part 4 of phase 4, and never for virtual machines, because the
   user's service `user@1000` did not start.

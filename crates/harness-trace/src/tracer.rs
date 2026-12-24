@@ -1,7 +1,7 @@
 use crate::{
-    Agent, Artefacts, Block, Exit, Happened, Level, Note, Outcome, Params, Replayed, Resolution,
-    SegmentWriter, Signature, Step, StepContent, Timing, Tokens, ToolRun, TraceConfig, TraceError,
-    Traces,
+    Agent, Approval, Artefacts, Block, Exit, Happened, Level, Note, Outcome, Params, Replayed,
+    Resolution, SegmentWriter, Signature, Step, StepContent, Timing, Tokens, ToolRun, TraceConfig,
+    TraceError, Traces,
     prune::shared_lock,
     scrub::Scrubber,
     write::{now_ms, schema},
@@ -502,6 +502,14 @@ impl Tracer {
                 artefacts.read.extend(end.read);
                 artefacts.written.extend(end.written);
             }
+        });
+    }
+
+    /// The agent learned what the user has decided.
+    pub fn decided(&self, action: &str, granted: bool) {
+        self.with(|open, _| {
+            let action = action.into();
+            open.step.approvals.push(Approval { action, granted });
         });
     }
 

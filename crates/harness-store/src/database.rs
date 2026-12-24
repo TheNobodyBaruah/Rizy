@@ -10,11 +10,12 @@ use std::{
 };
 
 /// Each version adds one script. Released scripts never change.
-const VERSIONS: [&str; 4] = [
+const VERSIONS: [&str; 5] = [
     include_str!("schema.sql"),
     include_str!("trace_index.sql"),
     include_str!("audit_signature.sql"),
     include_str!("job_cancel.sql"),
+    include_str!("question.sql"),
 ];
 
 /// Live state that several processes of the user share: jobs, the audit log and the candidate
@@ -173,7 +174,7 @@ impl Database {
     }
 
     /// Claims the oldest unfinished job of a kind that nobody holds: one that is new, or whose
-    /// holder died or stalled. Call this on startup to resume what was interrupted. The claim
+    /// holder died or stalled. Jobs that wait for an answer are left out. Call this on startup to resume what was interrupted. The claim
     /// lasts for `time` unless it is renewed.
     ///
     /// # Errors
@@ -182,6 +183,10 @@ impl Database {
         let job = self.lock().query_row(
             "UPDATE job SET attempt = attempt + 1, held_until_ms = ?1 WHERE row = (
                  SELECT row FROM job WHERE kind = ?2 AND result IS NULL AND held_until_ms <= ?3
+                 AND (cancelled = 1 OR NOT EXISTS (
+                     SELECT 1 FROM question
+                     WHERE job = job.row AND granted IS NULL AND until_ms > ?3
+                 ))
                  ORDER BY row LIMIT 1
              ) RETURNING row, attempt, id, input, checkpoint",
             params![until(time), kind, now()],
@@ -338,12 +343,12 @@ pub fn until(time: Duration) -> i64 {
     now().saturating_add(i64::try_from(time.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn json(row: &Row<'_>, column: usize) -> rusqlite::Result<Value> {
+pub fn json(row: &Row<'_>, column: usize) -> rusqlite::Result<Value> {
     let text = row.get::<_, String>(column)?;
     serde_json::from_str(&text).map_err(|error| unreadable(column, error))
 }
 
-fn unreadable(
+pub fn unreadable(
     column: usize,
     error: impl std::error::Error + Send + Sync + 'static,
 ) -> rusqlite::Error {

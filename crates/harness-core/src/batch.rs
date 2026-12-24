@@ -8,7 +8,9 @@ use crate::{
     session::Record,
 };
 use harness_ai::{Content, ToolSpec};
-use harness_ext::{Progress, ReachFiles, RunCommand, Tool, ToolContext, ToolFault, ToolOutput};
+use harness_ext::{
+    Decision, Progress, ReachFiles, RunCommand, Tool, ToolContext, ToolFault, ToolOutput,
+};
 use harness_trace::{ContentHash, ToolEnd, Tracer};
 use harness_types::DataClass;
 use jsonschema::Validator;
@@ -232,7 +234,11 @@ impl Toolbox {
                         show(report, out).await;
                     }
                     let (index, output) = running.ended(ended, &calls, &mut done.fault);
-                    if let Some(output) = output {
+                    if let Some(mut output) = output {
+                        // Whatever becomes of the call, the user has decided this.
+                        for Decision { action, granted } in std::mem::take(&mut output.decisions) {
+                            tracer.decided(action, granted);
+                        }
                         let job = jobs.iter().find(|job| job.index == index);
                         let (output, tier) = close(job, output, &mut done.fault);
                         let version = job.map_or("", |job| job.tool.version());

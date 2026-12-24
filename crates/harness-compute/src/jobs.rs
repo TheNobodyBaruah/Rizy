@@ -1,7 +1,10 @@
 //! Keeping track of jobs, also across restarts (FR-7.2).
 
 use crate::{
-    Backend, BackendError, Finished, JobSpec, Launch, LaunchId, Look, State, spec::CHECKPOINT,
+    AskAbove, Backend, BackendError, Expense, Finished, JobSpec, Launch, LaunchId, Look, Price,
+    Question, State,
+    approval::{Asked, Spent},
+    spec::CHECKPOINT,
 };
 use harness_sandbox::AuditLog;
 use harness_store::{
@@ -49,6 +52,8 @@ pub struct Settings {
     pub lease: Duration,
     /// Jobs at the same time, for each backend.
     pub at_once: usize,
+    /// Jobs that can take or cost more than this wait for the user's approval.
+    pub ask_above: AskAbove,
 }
 
 /// Why a job was not accepted.
@@ -66,6 +71,9 @@ pub enum SubmitError {
         /// Where it would have run.
         backend: String,
     },
+    /// It needs the user's approval, but that could not be written to the audit log.
+    #[error("the job was refused: {0}")]
+    Unaudited(String),
     /// An input is missing or damaged, or the job could not be written down.
     #[error("the job was not stored: {0}")]
     Store(#[from] StoreError),
@@ -84,6 +92,8 @@ pub enum Ending {
     },
     /// The program was stopped at its time limit.
     TimedOut,
+    /// The user said no.
+    NotApproved,
     /// Someone cancelled it.
     Cancelled,
     /// It was not done in time, waiting included.
@@ -119,6 +129,13 @@ pub struct JobEnd {
 pub enum JobState {
     /// It has not been started.
     Waiting,
+    /// It waits for the user. Nothing of it runs or costs anything.
+    NeedsApproval {
+        /// What the user has to decide.
+        question: Question,
+        /// How many chunks are finished.
+        finished_chunks: u32,
+    },
     /// It was started, and nobody has seen its end yet.
     Running {
         /// How often its program was started. Each chunk needs a start.
@@ -149,12 +166,23 @@ struct Submitted {
     at_ms: u64,
 }
 
+impl Submitted {
+    fn expires_ms(&self) -> u64 {
+        let limit = u64::try_from(self.spec.expires_after.as_millis()).unwrap_or(u64::MAX);
+        self.at_ms.saturating_add(limit)
+    }
+}
+
 /// What it keeps of its progress. Earlier versions did not write all of this.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Progress {
     /// The latest start, written down before it happens. 0 means none.
     launch: u32,
+    /// The most that all starts together have cost, in millionths of a US dollar.
+    spent_micro_usd: u64,
+    /// Whether there was a start that nobody knows the price of, so that the sum is too low.
+    is_spent_unknown: bool,
     /// Whether the latest start is done with, because its chunk is finished. It only has to be
     /// cleared. This is written together with the chunk, so none is counted twice.
     is_collected: bool,
@@ -172,6 +200,16 @@ struct Progress {
     log_lost: Option<String>,
     /// Set once the job is over. After that only cleaning up is left.
     end: Option<JobEnd>,
+}
+
+impl Progress {
+    fn spent(&self) -> Spent {
+        Spent {
+            launches: self.launch,
+            chunks: self.chunks,
+            micro_usd: (!self.is_spent_unknown).then_some(self.spent_micro_usd),
+        }
+    }
 }
 
 /// All jobs. Several processes can use the same database: each job belongs to one at a time.
@@ -214,7 +252,8 @@ impl Jobs {
         self
     }
 
-    /// Checks a job and writes it down. [`Self::work`] runs it, in this process or another.
+    /// Checks a job and writes it down. [`Self::work`] runs it, in this process or another. If it
+    /// is above the limits, it first waits for an [`Approver`](crate::Approver).
     ///
     /// # Errors
     /// Returns [`SubmitError`] if it cannot run where the settings say. It never runs elsewhere
@@ -236,9 +275,40 @@ impl Jobs {
             hashes.try_for_each(|hash| content.file(*hash).map(drop))
         })
         .await?;
-        let submitted = serde_json::to_value(Submitted { spec, at_ms: now() });
-        let submitted = submitted.map_err(StoreError::from)?;
-        Ok(self.database.add_job(&kind(&**backend), &submitted)?)
+        let (spent, price) = (Progress::default().spent(), backend.price(&spec));
+        let expense = spent
+            .must_ask(&spec, price, self.settings.ask_above, None)
+            .then(|| spent.expense(&spec, price));
+        let submitted = Submitted { spec, at_ms: now() };
+        let until_ms = submitted.expires_ms();
+        let submitted = serde_json::to_value(submitted).map_err(StoreError::from)?;
+        let kind = kind(&**backend);
+        let Some(expense) = expense else {
+            return Ok(self.database.add_job(&kind, &submitted)?);
+        };
+        let asked = asked(&**backend, expense)?;
+        let held = self
+            .database
+            .add_held_job(&kind, &submitted, &asked, until_ms);
+        let (id, _) = held?;
+        if let Err(reason) = self.note_request(id, &**backend, expense) {
+            self.database.cancel_job(id)?;
+            return Err(SubmitError::Unaudited(reason));
+        }
+        Ok(id)
+    }
+
+    fn note_request(&self, id: Id, backend: &dyn Backend, expense: Expense) -> Result<(), String> {
+        let detail = json!({
+            "job": id.to_string(),
+            "backend": backend.name(),
+            "seconds": expense.time.as_secs(),
+            "micro_usd": expense.micro_usd,
+            "spent_micro_usd": expense.spent_micro_usd,
+            "launches": expense.launches,
+        });
+        let written = self.audit.write(ACTOR, "approval_requested", &detail);
+        written.map_err(|error| format!("the audit log cannot be written: {error}"))
     }
 
     /// How a job is doing.
@@ -250,8 +320,14 @@ impl Jobs {
         let submitted: Submitted = serde_json::from_value(job.input)?;
         let progress = job.checkpoint.map(serde_json::from_value).transpose()?;
         let progress: Progress = progress.unwrap_or_default();
+        let open = self.database.open_questions()?;
+        let open = open.into_iter().find(|question| question.job == id);
         let state = match job.result {
             Some(end) => JobState::Ended(serde_json::from_value(end)?),
+            None if let Some(question) = open => JobState::NeedsApproval {
+                question: Question::read(question)?,
+                finished_chunks: progress.chunks,
+            },
             None if progress.launch == 0 => JobState::Waiting,
             None => JobState::Running {
                 launches: progress.launch,
@@ -283,6 +359,16 @@ impl Jobs {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             read => read.map_err(|error| at(&path, error)),
         }
+    }
+
+    /// What the user has decided about a job, oldest first: which question, and whether it was a yes.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if it cannot be read.
+    pub fn decisions(&self, id: Id) -> Result<Vec<(Id, bool)>, StoreError> {
+        let questions = self.database.questions_of(id)?.into_iter();
+        let decided = questions.filter_map(|one| one.granted.map(|granted| (one.id, granted)));
+        Ok(decided.collect())
     }
 
     /// Asks for a job to be stopped. That happens as soon as whoever works on it notices.
@@ -430,10 +516,9 @@ impl Held {
         if self.progress.end.is_some() {
             return self.conclude().await;
         }
+        let expires_ms = submitted.expires_ms();
         let spec = Arc::new(submitted.spec);
         self.place = backend.place(&spec);
-        let limit = u64::try_from(spec.expires_after.as_millis()).unwrap_or(u64::MAX);
-        let expires_ms = submitted.at_ms.saturating_add(limit);
         let nothing = BTreeMap::new;
         let mut next_look = Instant::now();
         loop {
@@ -488,7 +573,26 @@ impl Held {
                                     );
                                     return self.end(Ending::Failed { reason }, nothing()).await;
                                 }
-                                if let Err(reason) = self.launch(&spec).await? {
+                                let price = backend.price(&spec);
+                                match self.permission(&spec, price)? {
+                                    Permission::Given => {}
+                                    Permission::Refused => {
+                                        return self.end(Ending::NotApproved, nothing()).await;
+                                    }
+                                    Permission::Needed(expense) => {
+                                        let noted = jobs.note_request(self.id, &*backend, expense);
+                                        if let Err(reason) = noted {
+                                            let ending = Ending::Failed { reason };
+                                            return self.end(ending, nothing()).await;
+                                        }
+                                        self.save()?;
+                                        let asked = asked(&*backend, expense)?;
+                                        let database = &jobs.database;
+                                        database.hold_job(&self.lease, &asked, expires_ms)?;
+                                        return Ok(());
+                                    }
+                                }
+                                if let Err(reason) = self.launch(&spec, price).await? {
                                     return self.end(Ending::Failed { reason }, nothing()).await;
                                 }
                             }
@@ -527,6 +631,23 @@ impl Held {
             let rest = next_look.saturating_duration_since(Instant::now());
             sleep(rest.min(NOTICE).min(jobs.settings.lease / 4)).await;
         }
+    }
+
+    /// Whether the job may be started once more. This is asked before every start, also for jobs
+    /// that were submitted when other limits or prices held.
+    fn permission(&self, spec: &JobSpec, price: Price) -> Result<Permission, StoreError> {
+        let mut questions = self.jobs.database.questions_of(self.id)?;
+        let granted = match questions.pop() {
+            Some(last) if last.granted == Some(false) => return Ok(Permission::Refused),
+            Some(last) if last.granted == Some(true) => Some(Question::read(last)?.expense),
+            _ => None,
+        };
+        let spent = self.progress.spent();
+        let limit = self.jobs.settings.ask_above;
+        Ok(match spent.must_ask(spec, price, limit, granted) {
+            true => Permission::Needed(spent.expense(spec, price)),
+            false => Permission::Given,
+        })
     }
 
     /// How much of the log there is. Losing the log must not cost the job, nor stop the others.
@@ -626,9 +747,20 @@ impl Held {
 
     /// Starts the job. The start is written down first, so a crash at any point leaves a name under
     /// which the backend can be asked. Writing it down also proves that the job is still ours.
-    async fn launch(&mut self, spec: &Arc<JobSpec>) -> Result<Result<(), String>, StoreError> {
+    async fn launch(
+        &mut self,
+        spec: &Arc<JobSpec>,
+        price: Price,
+    ) -> Result<Result<(), String>, StoreError> {
         self.progress.log_start = self.log_length();
         self.progress.launch += 1;
+        // Before the start, so that a crash cannot hide what it cost.
+        let spent = &mut self.progress.spent_micro_usd;
+        match price {
+            Price::Free => {}
+            Price::AtMost { micro_usd } => *spent = spent.saturating_add(micro_usd),
+            Price::Unknown => self.progress.is_spent_unknown = true,
+        }
         self.progress.is_collected = false;
         self.save()?;
         // The program only: arguments can hold what the user pasted.
@@ -723,6 +855,18 @@ impl Drop for Held {
         // Does nothing if the job is over or someone else's.
         let _ = self.jobs.database.renew_job(&self.lease, Duration::ZERO);
     }
+}
+
+/// Whether a job may be started.
+enum Permission {
+    Given,
+    Refused,
+    Needed(Expense),
+}
+
+fn asked(backend: &dyn Backend, expense: Expense) -> Result<Value, StoreError> {
+    let backend = backend.name().into();
+    Ok(serde_json::to_value(Asked { backend, expense })?)
 }
 
 /// What the database calls the jobs of a backend. Those of a backend that is not set up wait.

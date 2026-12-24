@@ -241,7 +241,7 @@ hosts = ["huggingface.co"]
 | **The PRD says** | A job has a time limit, and long simulations run as a chain of short chunks (FR-7.1). It does not say how the two fit together. |
 | **We do** | The limit counts for each chunk. A job is refused if its time to live is shorter than the limit times the number of chunks. |
 | **Why** | A chunk that hangs is noticed after minutes and not after days. Time lost through interruptions does not count against the program. |
-| **The price** | Whoever wants to know the longest total time has to multiply. The approval in part 3 has to do that too. |
+| **The price** | Whoever wants to know the longest total time has to multiply. The approval of long jobs does that (FR-7.5). |
 
 ### 25. Finished chunks are kept, even if the job fails
 
@@ -260,3 +260,30 @@ hosts = ["huggingface.co"]
 | **We do** | That holds, but if the place loses the job 20 times without one finished chunk in between, the job fails and says that it may need shorter chunks. Closing Rizy does not count. |
 | **Why** | It would never finish, and could cost money until it expires. |
 | **The price** | A very unlucky job is given up although it could have worked. Its finished chunks are kept. |
+
+### 27. A question without an answer is in the audit log, not in the trace
+
+| | |
+| --- | --- |
+| **The PRD says** | The approval request and its outcome are written to the trace (FR-7.5). |
+| **We do** | The audit log gets the request and the answer, each when it happens. The trace gets the decision, in the step of the first call that learns of it. |
+| **Why** | The published trace format has only yes and no, and does not change. Writing "no" for a question that is still open would be false. The answer can also come when no session is open. |
+| **The price** | Whoever has only the trace cannot see that a job is still waiting, except in the text of the tool's result at the level `full`. If no agent asks about the job again, the answer is only in the audit log. |
+
+### 28. An approval covers an amount, and Rizy asks again beyond it
+
+| | |
+| --- | --- |
+| **The PRD says** | Anything above a configured cost or duration pauses and asks (FR-7.5). It does not say what happens when interruptions make an approved job more expensive. |
+| **We do** | The most that each start can cost is added up. Before a start that could go beyond the approved amount, the job pauses and asks again. If the price is unknown, a yes covers one start for each chunk that is left. The user is asked about time only once. |
+| **Why** | A job may be interrupted up to 20 times for each chunk. One yes to 5 dollars could otherwise become many times that. |
+| **The price** | A job on a service with interruptions can stop in the middle and wait for an answer. Its finished chunks and the latest checkpoint are kept. |
+
+### 29. Waiting for an answer counts towards the time to live
+
+| | |
+| --- | --- |
+| **The PRD says** | A job has a time to live (FR-7.1), and the pause survives a restart (FR-7.5). It does not say whether the pause counts. |
+| **We do** | It counts. A job without an answer expires like any other job that is not done in time. |
+| **Why** | A yes to a forgotten question should not start something weeks later that nobody needs any more. |
+| **The price** | Whoever answers late has to submit the job again. Whoever answers just in time can pay for a job that then expires halfway. |

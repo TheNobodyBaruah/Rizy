@@ -2,7 +2,9 @@
 //! pretends to be far away. It has files and programs of its own, and takes computers back.
 
 use super::{BoxFuture, Watcher};
-use harness_compute::{Backend, BackendError, Finished, JobSpec, Launch, LaunchId, Look, State};
+use harness_compute::{
+    Backend, BackendError, Finished, JobSpec, Launch, LaunchId, Look, Price, State,
+};
 use harness_sandbox::{Command, Ended, Recorder, Sandbox, SandboxError, Tier};
 use harness_store::{ContentHash, ContentStore, Id};
 use serde_json::Value;
@@ -139,6 +141,8 @@ pub struct Cloud {
     pub content: ContentStore,
     /// Launches by number whose computer is taken back before their results are delivered.
     pub reclaims: fn(u32) -> bool,
+    /// What each launch costs at most.
+    pub price: Mutex<Price>,
     /// While this is set, nothing can be deleted.
     pub is_stuck: AtomicBool,
     /// What each launch had to fetch.
@@ -152,11 +156,17 @@ impl Cloud {
         Self {
             content,
             reclaims: |_| false,
+            price: Mutex::new(Price::Free),
             is_stuck: AtomicBool::new(false),
             fetched: Mutex::default(),
             rented: Mutex::default(),
             newest: Mutex::default(),
         }
+    }
+
+    /// Whether nothing is rented.
+    pub fn is_empty(&self) -> bool {
+        self.rented.lock().unwrap().is_empty()
     }
 
     fn start(&self, launch: &Launch) -> Result<(), BackendError> {
@@ -257,6 +267,10 @@ impl Backend for Cloud {
 
     fn accept(&self, _: &JobSpec) -> Result<(), String> {
         Ok(())
+    }
+
+    fn price(&self, _: &JobSpec) -> Price {
+        *self.price.lock().unwrap()
     }
 
     fn place(&self, _: &JobSpec) -> Value {

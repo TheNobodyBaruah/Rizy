@@ -6,10 +6,14 @@ mod common;
 
 use common::*;
 use harness_compute::{
-    Backend, BackendError, BoxFuture, Finished, JobSpec, Jobs, Launch, LaunchId, Local, Look,
-    Settings, State,
+    Approver, AskAbove, Backend, BackendError, BoxFuture, Finished, JobSpec, Jobs, Launch,
+    LaunchId, Local, Look, Price, Settings, State,
 };
-use harness_core::{Archive, Outcome, StoredAudit, job_tools};
+use harness_core::{
+    Archive, Outcome, Presence, StoredAudit, job_tools,
+    trace::{Level, TraceConfig, Tracer, Traces},
+};
+use harness_ext::ToolOutput;
 use harness_sandbox::{MachineFiles, MicroVm, ProcessSandbox};
 use harness_store::{ContentHash, ContentStore, DataClass, Database, Id, Manifest, Origin, Record};
 use serde_json::{Value, json};
@@ -46,6 +50,10 @@ impl Backend for Quick {
 
     fn accept(&self, _: &JobSpec) -> Result<(), String> {
         Ok(())
+    }
+
+    fn price(&self, _: &JobSpec) -> Price {
+        Price::Free
     }
 
     fn place(&self, _: &JobSpec) -> Value {
@@ -118,6 +126,7 @@ impl Lab {
             backend: name.into(),
             lease: Duration::from_secs(60),
             at_once: 1,
+            ask_above: AskAbove::default(),
         };
         let audit = Arc::new(StoredAudit(database.clone()));
         let logs = dir.path().join("logs");
@@ -133,15 +142,48 @@ impl Lab {
 
     /// An agent whose model does this. Each call is another one, as after a restart.
     async fn agent(&self, class: Option<DataClass>, call: (&'static str, Value)) -> String {
-        let steps = vec![Step::Calls(vec![call])];
+        let off = Tracer::off();
+        self.recorded(class, Presence::Unattended, &off, vec![call])
+            .await
+    }
+
+    /// Makes these calls one after the other, and returns the last answer.
+    async fn recorded(
+        &self,
+        class: Option<DataClass>,
+        presence: Presence,
+        tracer: &Tracer,
+        calls: Vec<(&'static str, Value)>,
+    ) -> String {
+        let steps = calls.into_iter().map(|call| Step::Calls(vec![call]));
+        let steps = steps.collect();
         let mut rig = rig_with(steps, vec![], "", |config| {
-            config.tools = job_tools(&self.jobs, &self.archive);
+            config.tools = job_tools(&self.jobs, &self.archive, presence);
+            config.tracer = tracer.clone();
             config.archive = Some(self.archive.clone());
             config.data_class = class;
         });
         assert_eq!(rig.run("go").await, Outcome::Done);
         let transcript = rig.transcript();
         transcript[transcript.len() - 2].clone()
+    }
+
+    fn approver(&self) -> Approver {
+        Approver::new(
+            self.database.clone(),
+            Arc::new(StoredAudit(self.database.clone())),
+        )
+    }
+
+    /// Plays the user: waits for a question and answers it.
+    async fn answer(&self, granted: bool) -> String {
+        loop {
+            if let Some(question) = self.approver().pending().unwrap().pop() {
+                self.approver().decide(question.id, granted).unwrap();
+                return question.job.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn raw(&self, content: &[u8]) -> ContentHash {
@@ -270,7 +312,11 @@ async fn an_agent_can_ask_for_chunks() {
     submit["minutes"] = json!(5000);
     let job = job_in(&lab.agent(None, ("job_submit", submit)).await);
     let said = lab.agent(None, ("job_status", json!({ "job": job }))).await;
-    assert!(said.contains("waiting"), "{said}");
+    assert!(
+        said.contains("approval") && said.contains("250 hours"),
+        "{said}"
+    );
+    lab.answer(true).await;
     let working = tokio::spawn(lab.jobs.clone().work());
     let wait = json!({ "job": job, "wait_seconds": 60 });
     let said = lab.agent(None, ("job_status", wait)).await;
@@ -304,6 +350,190 @@ async fn an_agent_cannot_ask_for_months() {
             "{said}"
         );
     }
+}
+
+/// A request that needs approval.
+fn long() -> Value {
+    let mut submit = request(&json!({}));
+    submit["minutes"] = json!(61);
+    submit
+}
+
+struct Recorder {
+    config: TraceConfig,
+    tracer: Tracer,
+}
+
+impl Recorder {
+    fn new(dir: &TempDir) -> Self {
+        let config = TraceConfig {
+            level: Level::Metadata,
+            ..TraceConfig::off(dir.path())
+        };
+        let tracer = Tracer::new(&config, None).unwrap();
+        Self { config, tracer }
+    }
+
+    /// The approvals in each step.
+    fn approvals(&self) -> Vec<Vec<(String, bool)>> {
+        let traces = Traces::open(&self.config.root).unwrap();
+        let steps = traces.steps(self.tracer.session().unwrap()).unwrap();
+        let approvals = steps.into_iter().map(|step| {
+            let approvals = step.approvals.into_iter();
+            approvals.map(|one| (one.action, one.granted)).collect()
+        });
+        approvals.collect()
+    }
+}
+
+#[tokio::test]
+async fn an_agent_waits_while_the_user_decides_and_the_trace_says_how() {
+    for granted in [true, false] {
+        let lab = Lab::new(None);
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(&dir);
+        let calls = vec![("job_submit", long())];
+        let agent = lab.recorded(None, Presence::Attended, &recorder.tracer, calls);
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            lab.answer(granted).await
+        };
+        let (said, job) = tokio::join!(agent, answer);
+        assert!(said.contains(&job), "{said}");
+        let expected = if granted { "approved" } else { "said no" };
+        assert!(said.contains(expected), "{said}");
+        assert_eq!(said.starts_with("error: "), !granted, "{said}");
+        let approvals = recorder.approvals();
+        assert_eq!(approvals[0], [("run_job".to_owned(), granted)]);
+        assert!(approvals[1..].iter().all(Vec::is_empty));
+        let audit = lab.database.audit_log().unwrap();
+        assert!(audit.iter().any(|one| one.action == "approval_requested"));
+        assert!(
+            lab.quick.specs.lock().unwrap().is_empty(),
+            "nobody works yet"
+        );
+    }
+}
+
+/// Only the call that needs the answer waits for it.
+#[tokio::test]
+async fn other_tools_go_on_while_a_call_waits_for_approval() {
+    let lab = Lab::new(None);
+    let log = Log::default();
+    let seen = log.clone();
+    let look = fake("look", move |_, _| {
+        let seen = seen.clone();
+        async move {
+            seen.add("looked");
+            Ok(ToolOutput::text("ok"))
+        }
+    });
+    let calls = vec![("job_submit", long()), ("look", n(1))];
+    let mut rig = rig_with(vec![Step::Calls(calls)], vec![look], "", |config| {
+        config
+            .tools
+            .extend(job_tools(&lab.jobs, &lab.archive, Presence::Attended));
+        config.archive = Some(lab.archive.clone());
+    });
+    let answer = async {
+        let looked = async {
+            while log.entries().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let looked = tokio::time::timeout(Duration::from_secs(20), looked).await;
+        lab.answer(true).await;
+        looked.expect("it was held up");
+    };
+    let (outcome, ()) = tokio::join!(rig.run("go"), answer);
+    assert_eq!(outcome, Outcome::Done);
+    let transcript = rig.transcript();
+    assert!(
+        transcript
+            .iter()
+            .any(|line| line.contains("has approved it")),
+        "{transcript:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_without_a_user_goes_on_and_learns_the_decision_later() {
+    let lab = Lab::new(None);
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Recorder::new(&dir);
+    let run = |calls| lab.recorded(None, Presence::Unattended, &recorder.tracer, calls);
+    let said = run(vec![("job_submit", long())]).await;
+    let job = job_in(&said);
+    assert!(
+        said.contains("has to approve") && said.contains("61 minutes"),
+        "{said}"
+    );
+    let look = || ("job_status", json!({ "job": job }));
+    let said = run(vec![look()]).await;
+    assert!(said.contains("waits for the user's approval"), "{said}");
+    // No answer is not a no.
+    assert!(recorder.approvals().iter().all(Vec::is_empty));
+
+    lab.answer(false).await;
+    let working = tokio::spawn(lab.jobs.clone().work());
+    let wait = ("job_status", json!({ "job": job, "wait_seconds": 60 }));
+    let result = ("job_result", json!({ "job": job }));
+    let before = recorder.approvals().len();
+    let said = run(vec![wait, result, look()]).await;
+    working.abort();
+    assert!(said.contains("the user said no"), "{said}");
+    let approvals = recorder.approvals().split_off(before);
+    assert_eq!(approvals[0], [("run_job".to_owned(), false)]);
+    assert!(
+        approvals[1..].iter().all(Vec::is_empty),
+        "only once: {approvals:?}"
+    );
+}
+
+/// The result of a job that was refused is an error, but the decision still counts.
+#[tokio::test]
+async fn a_decision_is_recorded_even_if_the_call_fails() {
+    let lab = Lab::new(None);
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Recorder::new(&dir);
+    let job = job_in(&lab.agent(None, ("job_submit", long())).await);
+    lab.answer(true).await;
+    let calls = vec![("job_result", json!({ "job": job }))];
+    let said = lab
+        .recorded(None, Presence::Unattended, &recorder.tracer, calls)
+        .await;
+    assert!(
+        said.starts_with("error: ") && said.contains("not ended"),
+        "{said}"
+    );
+    assert_eq!(recorder.approvals()[0], [("run_job".to_owned(), true)]);
+}
+
+#[tokio::test]
+async fn an_agent_cannot_approve_its_own_job() {
+    let lab = Lab::new(None);
+    let tools = job_tools(&lab.jobs, &lab.archive, Presence::Unattended);
+    let names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
+    assert_eq!(
+        names,
+        ["job_submit", "job_status", "job_result", "job_cancel"]
+    );
+    for name in ["approved", "granted", "ask_above"] {
+        let mut submit = long();
+        submit[name] = json!(true);
+        let said = lab.agent(None, ("job_submit", submit)).await;
+        assert!(said.starts_with("error: "), "{name}: {said}");
+    }
+    assert!(lab.approver().pending().unwrap().is_empty());
+    let job = job_in(&lab.agent(None, ("job_submit", long())).await);
+    let working = tokio::spawn(lab.jobs.clone().work());
+    for tool in ["job_approve", "job_status", "job_result"] {
+        lab.agent(None, (tool, json!({ "job": job }))).await;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    working.abort();
+    assert_eq!(lab.approver().pending().unwrap().len(), 1);
+    assert!(lab.quick.specs.lock().unwrap().is_empty());
 }
 
 /// Hours of work can be in them.

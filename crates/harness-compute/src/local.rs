@@ -2,7 +2,7 @@
 
 use crate::{
     Backend, BackendError, BoxFuture, Environment, Finished, JobSpec, Launch, LaunchId, Look,
-    State, jobs::blocking,
+    Price, State, jobs::blocking,
 };
 use harness_sandbox::{Command, Ended, Fence, Recorder, Sandbox, Tier, Watcher};
 use harness_store::{ContentHash, ContentStore, Id, StoreError, create_folder};
@@ -235,6 +235,10 @@ impl Backend for Local {
             return Err("jobs need a sandbox without network".into());
         }
         Ok(())
+    }
+
+    fn price(&self, _: &JobSpec) -> Price {
+        Price::Free
     }
 
     fn place(&self, spec: &JobSpec) -> Value {

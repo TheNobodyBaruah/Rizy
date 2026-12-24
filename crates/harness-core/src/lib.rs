@@ -26,7 +26,7 @@ pub use event::{AgentEvent, EventKind, Identity, Outcome};
 pub use harness_store::StoreError;
 pub use hooks::{Compactor, ContextView, Hooks, Moment, NoHooks, TurnDecision, TurnReport};
 pub use inbox::{Delivery, Handle, QueueMode};
-pub use jobs::job_tools;
+pub use jobs::{Presence, job_tools};
 pub use ledger::{BudgetLimit, Ledger, Reservation, Spend};
 pub use replay::{Divergence, ReplayError, Rerun, Verified, fork, rerun, verify};
 pub use safety::{Safety, StoredAudit};
