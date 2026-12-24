@@ -6,4 +6,4 @@ mod tool;
 /// What a tool can ask to have run.
 pub use harness_types::{Command, Ended};
 pub use runner::{NoAccess, NotRun, ReachFiles, RunCommand};
-pub use tool::{Artefact, BoxFuture, Progress, Tool, ToolContext, ToolFault, ToolOutput};
+pub use tool::{Artefact, BoxFuture, Decision, Progress, Tool, ToolContext, ToolFault, ToolOutput};

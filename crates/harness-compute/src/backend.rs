@@ -1,6 +1,6 @@
 //! A place where jobs run (FR-7.4).
 
-use crate::{BoxFuture, JobSpec};
+use crate::{BoxFuture, JobSpec, Price};
 use harness_store::{ContentHash, Id};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -94,6 +94,10 @@ pub trait Backend: Send + Sync {
     /// # Errors
     /// Returns the reason if not.
     fn accept(&self, spec: &JobSpec) -> Result<(), String>;
+
+    /// The most that one launch of this costs. If that is not certain, it must be
+    /// [`Price::Unknown`], never a guess.
+    fn price(&self, spec: &JobSpec) -> Price;
 
     /// Where and how protected it would run, for the audit log. It must contain `sandbox_tier`.
     fn place(&self, spec: &JobSpec) -> Value;

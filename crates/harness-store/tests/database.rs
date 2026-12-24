@@ -386,3 +386,83 @@ fn a_finished_job_cannot_be_cancelled_any_more() {
     db.cancel_job(id).unwrap();
     assert!(!db.job(id).unwrap().unwrap().is_cancelled);
 }
+
+fn later() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    u64::try_from(since.unwrap().as_millis()).unwrap() + 60_000
+}
+
+#[test]
+fn a_job_with_an_open_question_is_not_handed_out() {
+    let (_dir, path) = scratch();
+    let db = Database::open(&path).unwrap();
+    let (job, question) = db
+        .add_held_job("fold", &json!(1), &json!("may it?"), later())
+        .unwrap();
+    let other = db.add_job("fold", &json!(2)).unwrap();
+    assert_eq!(db.claim_job("fold", LONG).unwrap().unwrap().id, other);
+    assert!(db.claim_job("fold", LONG).unwrap().is_none());
+
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let open = db.open_questions().unwrap();
+    assert_eq!((open.len(), open[0].id, open[0].job), (1, question, job));
+    assert_eq!(
+        (&open[0].request, open[0].granted),
+        (&json!("may it?"), None)
+    );
+    db.answer_question(question, true).unwrap();
+    assert!(db.open_questions().unwrap().is_empty());
+    assert_eq!(db.questions_of(job).unwrap()[0].granted, Some(true));
+    assert_eq!(db.claim_job("fold", LONG).unwrap().unwrap().id, job);
+}
+
+#[test]
+fn only_the_first_answer_counts() {
+    let (_dir, path) = scratch();
+    let db = Database::open(&path).unwrap();
+    let held = db.add_held_job("fold", &json!(1), &json!(null), later());
+    let (job, question) = held.unwrap();
+    db.answer_question(question, false).unwrap();
+    let again = db.answer_question(question, true);
+    assert!(
+        matches!(again, Err(StoreError::NoSuchQuestion(_))),
+        "{again:?}"
+    );
+    assert_eq!(db.questions_of(job).unwrap()[0].granted, Some(false));
+}
+
+/// Someone has to write down how it ended.
+#[test]
+fn a_held_job_is_handed_out_if_it_is_cancelled_or_too_old() {
+    let (_dir, path) = scratch();
+    let db = Database::open(&path).unwrap();
+    let held = db.add_held_job("fold", &json!(1), &json!(null), later());
+    let (job, question) = held.unwrap();
+    db.cancel_job(job).unwrap();
+    let (old, old_question) = db.add_held_job("dock", &json!(1), &json!(null), 1).unwrap();
+    assert!(db.open_questions().unwrap().is_empty());
+    for question in [question, old_question] {
+        assert!(db.answer_question(question, true).is_err());
+    }
+    assert_eq!(db.claim_job("fold", LONG).unwrap().unwrap().id, job);
+    assert_eq!(db.claim_job("dock", LONG).unwrap().unwrap().id, old);
+}
+
+#[test]
+fn only_the_holder_can_ask_about_a_job() {
+    let (_dir, path) = scratch();
+    let db = Database::open(&path).unwrap();
+    db.add_job("fold", &json!(1)).unwrap();
+    let old = db.claim_job("fold", Duration::ZERO).unwrap().unwrap();
+    let new = db.claim_job("fold", LONG).unwrap().unwrap();
+    let asked = db.hold_job(&old.lease, &json!(null), later());
+    assert!(matches!(asked, Err(StoreError::LeaseLost)), "{asked:?}");
+    assert!(db.questions_of(new.id).unwrap().is_empty());
+    let question = db.hold_job(&new.lease, &json!(null), later()).unwrap();
+    // It has given the job back, and nobody gets it before there is an answer.
+    assert!(!db.job(new.id).unwrap().unwrap().is_held);
+    assert!(db.claim_job("fold", LONG).unwrap().is_none());
+    db.answer_question(question, true).unwrap();
+    assert!(db.claim_job("fold", LONG).unwrap().is_some());
+}

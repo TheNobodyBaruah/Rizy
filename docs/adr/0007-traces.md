@@ -73,8 +73,8 @@ for the old ones.
 
 - The user's settings are read by a function that nothing calls yet. The command line comes with a
   later phase, and so do commands for grading, export and pruning.
-- Sandbox tier, approvals and oracle verdicts have a place in the format, but nothing fills them
-  yet. `verify` compares verdicts already.
+- Oracle verdicts have a place in the format, but nothing fills them yet. `verify` compares them
+  already. Approvals are filled in for jobs ([0009](0009-jobs.md)).
 - The only sampling parameter is the output limit, as in requests (ADR 0003).
 - Pruning waits two seconds for steps to end and then reports that recording is under way. It is
   best run before a session starts.

@@ -207,6 +207,24 @@ async fn a_job_goes_on_from_its_checkpoint_after_a_stop(stage: Stage) {
     assert!(starts[&5] <= 2, "{starts:?}");
 }
 
+async fn a_job_over_the_limit_starts_only_after_a_yes(stage: Stage) {
+    let jobs = stage.jobs();
+    let mut spec = with_result(script("echo begin; echo done > out/result"));
+    spec.needs.time = Duration::from_secs(3601);
+    let id = jobs.submit(spec).await.unwrap();
+    let work = Arc::clone(&jobs).work();
+    let _ = tokio::time::timeout(Duration::from_millis(700), work).await;
+    let state = jobs.status(id).unwrap().state;
+    let JobState::NeedsApproval { question, .. } = state else {
+        panic!("{state:?}")
+    };
+    assert!(jobs.log(id, 0).unwrap().is_empty());
+    stage.site.approver().decide(question.id, true).unwrap();
+    let end = finish(&jobs, id).await;
+    assert_eq!((&end.ending, end.launches), (&Ending::Succeeded, 1));
+    assert_eq!(result(&stage.site, &end), b"done\n");
+}
+
 /// Someone who was slow must not start what others have taken over (docs/adr/0009-jobs.md).
 async fn an_old_launch_does_not_start_beside_a_newer_one(stage: Stage) {
     let backend = stage.backend();
@@ -261,6 +279,7 @@ macro_rules! suites {
             chunks_give_the_same_result_as_one_piece
             a_job_goes_on_from_its_checkpoint_after_a_stop
             an_old_launch_does_not_start_beside_a_newer_one
+            a_job_over_the_limit_starts_only_after_a_yes
         })*
     };
 }

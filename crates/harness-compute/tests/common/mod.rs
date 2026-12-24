@@ -9,8 +9,8 @@ mod cloud;
 #[allow(unused_imports, reason = "not every test program needs them")]
 pub use cloud::{Cloud, Open};
 use harness_compute::{
-    Backend, BackendError, BoxFuture, Finished, JobEnd, JobSpec, JobState, Jobs, Launch, LaunchId,
-    Local, Look, Most, Needs, Settings, State,
+    Approver, AskAbove, Backend, BackendError, BoxFuture, Finished, JobEnd, JobSpec, JobState,
+    Jobs, Launch, LaunchId, Local, Look, Most, Needs, Price, Settings, State,
 };
 use harness_sandbox::{AuditLog, Command, Ended, Recorder, Sandbox, SandboxError, Tier, Watcher};
 use harness_store::{ContentHash, ContentStore, Database, Id};
@@ -191,6 +191,10 @@ impl Backend for Far {
         Ok(())
     }
 
+    fn price(&self, _: &JobSpec) -> Price {
+        Price::Free
+    }
+
     fn place(&self, _: &JobSpec) -> Value {
         serde_json::json!({ "sandbox_tier": "far" })
     }
@@ -243,6 +247,7 @@ pub struct Site {
     pub content: ContentStore,
     pub notes: Arc<Notes>,
     pub lease: Duration,
+    pub ask_above: AskAbove,
 }
 
 /// A folder that may be deleted at the end.
@@ -279,11 +284,17 @@ impl Site {
             content,
             notes: Arc::default(),
             lease: Duration::from_secs(60),
+            ask_above: AskAbove::default(),
         }
     }
 
     pub fn database(&self) -> Arc<Database> {
         Arc::new(Database::open(&self.dir.path().join("rizy.db")).unwrap())
+    }
+
+    /// What an interface has, and no agent.
+    pub fn approver(&self) -> Approver {
+        Approver::new(self.database(), self.notes.clone())
     }
 
     pub fn work_folder(&self) -> PathBuf {
@@ -317,6 +328,7 @@ impl Site {
             backend: backend.name().into(),
             lease: self.lease,
             at_once: 2,
+            ask_above: self.ask_above,
         };
         let logs = self.dir.path().join("logs");
         let (content, notes) = (self.content.clone(), self.notes.clone());

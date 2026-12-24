@@ -5,11 +5,15 @@
 
 use crate::Archive;
 use harness_compute::{Ending, JobEnd, JobSpec, JobState, JobStatus, Jobs, Needs};
-use harness_ext::{Artefact, BoxFuture, Tool, ToolContext, ToolFault, ToolOutput};
+use harness_ext::{Artefact, BoxFuture, Decision, Tool, ToolContext, ToolFault, ToolOutput};
 use harness_types::{ContentHash, DataClass, Id};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use tokio::time::{Instant, sleep};
 
 /// The longest that a model can wait in one call.
@@ -35,18 +39,34 @@ enum Kind {
     Cancel,
 }
 
+/// Whether someone is there to answer questions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// Yes. A call that needs approval waits for the answer, however long that takes.
+    Attended,
+    /// No. The job waits, and the agent goes on.
+    Unattended,
+}
+
 struct JobTool {
+    presence: Presence,
+    /// Decisions that this agent knows of. Each is recorded once.
+    known: Arc<Mutex<HashSet<Id>>>,
     kind: Kind,
     jobs: Arc<Jobs>,
     archive: Archive,
 }
 
 /// Tools to submit jobs, to look at them, to collect their results and to cancel them. Programs that
-/// a model submits always count as untrusted.
+/// a model submits always count as untrusted. If a job needs approval, the tools can only wait for it.
+/// To give it takes an [`Approver`](harness_compute::Approver), which is for interfaces.
 #[must_use]
-pub fn job_tools(jobs: &Arc<Jobs>, archive: &Archive) -> Vec<Arc<dyn Tool>> {
+pub fn job_tools(jobs: &Arc<Jobs>, archive: &Archive, presence: Presence) -> Vec<Arc<dyn Tool>> {
+    let known = Arc::default();
     let kinds = [Kind::Submit, Kind::Status, Kind::Result, Kind::Cancel];
     let tool = |kind| JobTool {
+        presence,
+        known: Arc::clone(&known),
         kind,
         jobs: Arc::clone(jobs),
         archive: archive.clone(),
@@ -81,11 +101,70 @@ struct About {
 }
 
 impl JobTool {
-    async fn submit(
-        &self,
-        arguments: Value,
-        class: Option<DataClass>,
-    ) -> Result<ToolOutput, String> {
+    async fn act(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, String> {
+        let class = context.data_class();
+        let (id, result) = if let Kind::Submit = self.kind {
+            let id = self.submit(arguments, class).await?;
+            (id, self.submitted(id, context).await)
+        } else {
+            let (id, _) = self.find(&arguments, class)?;
+            let result = match self.kind {
+                Kind::Status => self.status(arguments, context).await,
+                Kind::Result => self.result(&arguments, class),
+                Kind::Submit | Kind::Cancel => self.cancel(&arguments, class),
+            };
+            (id, result)
+        };
+        let mut output = result.unwrap_or_else(ToolOutput::error);
+        let decisions = self.jobs.decisions(id).map_err(|error| error.to_string())?;
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let new = decisions.into_iter().filter(|(id, _)| known.insert(*id));
+        output.decisions = new
+            .map(|(_, granted)| Decision {
+                action: "run_job",
+                granted,
+            })
+            .collect();
+        Ok(output)
+    }
+
+    /// Tells what became of a new job, and waits for the user if that is necessary and possible.
+    async fn submitted(&self, id: Id, context: &ToolContext) -> Result<ToolOutput, String> {
+        let state = || {
+            let job = self.jobs.status(id);
+            job.map(|job| job.state).map_err(|error| error.to_string())
+        };
+        let next = "Use job_status to see how it is doing.";
+        let JobState::NeedsApproval { question, .. } = state()? else {
+            return Ok(ToolOutput::text(format!("Submitted as job {id}. {next}")));
+        };
+        let expense = question.expense;
+        let held = format!(
+            "Submitted as job {id}, but the user has to approve it first, because {expense}. It \
+             waits until then. {next}"
+        );
+        if self.presence == Presence::Unattended {
+            return Ok(ToolOutput::text(held));
+        }
+        let asks = format!("job {id} needs your approval, because {expense}");
+        context.report(asks).await;
+        while matches!(state()?, JobState::NeedsApproval { .. }) {
+            tokio::select! {
+                () = context.cancelled() => return Ok(ToolOutput::text(held)),
+                () = sleep(LOOK) => {}
+            }
+        }
+        let decisions = self.jobs.decisions(id).map_err(|error| error.to_string())?;
+        match decisions.last() {
+            Some((_, true)) => Ok(ToolOutput::text(format!(
+                "Submitted as job {id}. The user has approved it. {next}"
+            ))),
+            Some((_, false)) => Err(format!("the user said no to job {id}, so it does not run")),
+            None => Err(format!("job {id} was stopped before the user had decided")),
+        }
+    }
+
+    async fn submit(&self, arguments: Value, class: Option<DataClass>) -> Result<Id, String> {
         let asked: Request = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
         let needs = Needs {
             cpus: asked.cpus,
@@ -115,10 +194,7 @@ impl JobTool {
         spec.untrusted = true;
         spec.data_class = class;
         spec.about = json!({ "parents": parents, "why": asked.why });
-        let id = self.jobs.submit(spec).await.map_err(|e| e.to_string())?;
-        Ok(ToolOutput::text(format!(
-            "Submitted as job {id}. Use job_status to see how it is doing."
-        )))
+        self.jobs.submit(spec).await.map_err(|e| e.to_string())
     }
 
     /// Finds a job that this session may know about.
@@ -153,6 +229,14 @@ impl JobTool {
         };
         let state = match state {
             JobState::Waiting => "is waiting to be started".into(),
+            JobState::NeedsApproval {
+                question,
+                finished_chunks,
+            } => format!(
+                "waits for the user's approval{}, because {}",
+                finished(finished_chunks, chunks),
+                question.expense
+            ),
             JobState::Running {
                 launches,
                 finished_chunks,
@@ -252,6 +336,7 @@ fn described(end: &JobEnd, chunks: Option<u32>) -> String {
         Ending::Succeeded => "succeeded".into(),
         Ending::Failed { reason } => format!("failed: {reason}"),
         Ending::TimedOut => "was stopped at its time limit".into(),
+        Ending::NotApproved => "was not run any further, because the user said no".into(),
         Ending::Cancelled => "was cancelled".into(),
         Ending::Expired => "was given up, because it was not done in time".into(),
     };
@@ -279,7 +364,8 @@ impl Tool for JobTool {
                  the job at once. The program starts in a folder of its own, finds its inputs in \
                  in/ and must write its outputs to out/. Use relative paths. It has no network, and \
                  it may be started again from the beginning. Split work of more than a few minutes \
-                 into chunks, so that an interruption costs little."
+                 into chunks, so that an interruption costs little. A job that can cost money \
+                 or take long has to be approved by the user, and waits until then."
             }
             Kind::Status => "Shows how a job is doing and the end of its log. It can wait for it.",
             Kind::Result => {
@@ -291,7 +377,7 @@ impl Tool for JobTool {
     }
 
     fn version(&self) -> &'static str {
-        "2"
+        "3"
     }
 
     fn input_schema(&self) -> Value {
@@ -366,13 +452,7 @@ impl Tool for JobTool {
         context: ToolContext,
     ) -> BoxFuture<'_, Result<ToolOutput, ToolFault>> {
         Box::pin(async move {
-            let class = context.data_class();
-            let result = match self.kind {
-                Kind::Submit => self.submit(arguments, class).await,
-                Kind::Status => self.status(arguments, &context).await,
-                Kind::Result => self.result(&arguments, class),
-                Kind::Cancel => self.cancel(&arguments, class),
-            };
+            let result = self.act(arguments, &context).await;
             Ok(result.unwrap_or_else(ToolOutput::error))
         })
     }
