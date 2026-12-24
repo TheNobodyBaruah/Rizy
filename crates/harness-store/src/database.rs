@@ -10,10 +10,11 @@ use std::{
 };
 
 /// Each version adds one script. Released scripts never change.
-const VERSIONS: [&str; 3] = [
+const VERSIONS: [&str; 4] = [
     include_str!("schema.sql"),
     include_str!("trace_index.sql"),
     include_str!("audit_signature.sql"),
+    include_str!("job_cancel.sql"),
 ];
 
 /// Live state that several processes of the user share: jobs, the audit log and the candidate
@@ -50,6 +51,23 @@ pub struct Job {
     pub attempt: i64,
     /// Proves the claim.
     pub lease: JobLease,
+}
+
+/// What is known about a job, whoever holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobView {
+    /// What it works on.
+    pub input: Value,
+    /// Where its last holder got to.
+    pub checkpoint: Option<Value>,
+    /// How it ended, if it has.
+    pub result: Option<Value>,
+    /// How often it was claimed.
+    pub attempt: i64,
+    /// Whether someone is working on it.
+    pub is_held: bool,
+    /// Whether it was asked to stop.
+    pub is_cancelled: bool,
 }
 
 /// The right to work on a job, until it runs out.
@@ -223,6 +241,43 @@ impl Database {
             let result = row.get::<_, Option<String>>(0)?;
             result.map(|_| json(row, 0)).transpose()
         })?)
+    }
+
+    /// Looks a job up without claiming it.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the database fails.
+    pub fn job(&self, id: Id) -> Result<Option<JobView>, StoreError> {
+        let query = "SELECT input, checkpoint, result, attempt,
+                            held_until_ms > ?2 AND result IS NULL, cancelled
+                     FROM job WHERE id = ?1";
+        let maybe = |row: &Row<'_>, column| {
+            let text = row.get::<_, Option<String>>(column)?;
+            text.map(|_| json(row, column)).transpose()
+        };
+        let connection = self.lock();
+        let job = connection.query_row(query, params![id.to_string(), now()], |row| {
+            Ok(JobView {
+                input: json(row, 0)?,
+                checkpoint: maybe(row, 1)?,
+                result: maybe(row, 2)?,
+                attempt: row.get(3)?,
+                is_held: row.get(4)?,
+                is_cancelled: row.get(5)?,
+            })
+        });
+        Ok(job.optional()?)
+    }
+
+    /// Asks for a job to be stopped. It is still handed out to whoever claims it, because only its
+    /// holder can stop what may be running and write the result. After its end this does nothing.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if it could not be written.
+    pub fn cancel_job(&self, id: Id) -> Result<(), StoreError> {
+        let change = "UPDATE job SET cancelled = 1 WHERE id = ? AND result IS NULL";
+        self.lock().execute(change, [id.to_string()])?;
+        Ok(())
     }
 
     fn change_job(

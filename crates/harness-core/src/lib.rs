@@ -10,6 +10,7 @@ mod batch;
 mod event;
 mod hooks;
 mod inbox;
+mod jobs;
 mod ledger;
 mod recording;
 mod replay;
@@ -25,6 +26,7 @@ pub use event::{AgentEvent, EventKind, Identity, Outcome};
 pub use harness_store::StoreError;
 pub use hooks::{Compactor, ContextView, Hooks, Moment, NoHooks, TurnDecision, TurnReport};
 pub use inbox::{Delivery, Handle, QueueMode};
+pub use jobs::job_tools;
 pub use ledger::{BudgetLimit, Ledger, Reservation, Spend};
 pub use replay::{Divergence, ReplayError, Rerun, Verified, fork, rerun, verify};
 pub use safety::{Safety, StoredAudit};
@@ -33,6 +35,8 @@ pub use summary::Summarizer;
 /// Stops a run and everything it started.
 pub use tokio_util::sync::CancellationToken;
 
+/// Heavy work that runs elsewhere, for the crates above.
+pub use harness_compute as compute;
 /// Model selection, for the crates above.
 pub use harness_route as route;
 /// Sandboxes and project trust, for the crates above.

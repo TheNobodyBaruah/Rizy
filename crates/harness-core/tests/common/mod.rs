@@ -8,7 +8,7 @@ use harness_ai::{
 use harness_core::{Agent, AgentEvent, Config, EventKind, Handle, Outcome, RunOptions, Safety};
 use harness_ext::{Command, Ended, Tool, ToolContext, ToolFault, ToolOutput};
 use harness_route::{Policy, Router};
-use harness_sandbox::{AuditLog, Outbound, Recorder, Sandbox, SandboxError, Tier};
+use harness_sandbox::{AuditLog, Outbound, Recorder, Sandbox, SandboxError, Tier, Watcher};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -544,10 +544,11 @@ impl Sandbox for Pretend {
         self.requests.iter().map(|one| one.host.clone()).collect()
     }
 
-    fn run(
+    fn run_watched(
         &self,
         command: Command,
         record: Recorder,
+        _: Watcher,
     ) -> BoxFuture<'_, Result<Ended, SandboxError>> {
         Box::pin(async move {
             let is_sleep = command.program == "sleep";

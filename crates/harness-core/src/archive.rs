@@ -1,7 +1,7 @@
 use harness_ai::ModelId;
 use harness_ext::{Artefact, ToolOutput};
 use harness_store::{ContentStore, Manifest, Origin, Record, StoreError};
-use harness_types::{ContentHash, Id};
+use harness_types::{ContentHash, DataClass, Id};
 use std::fmt::Write;
 
 /// Where artefacts and their origins are kept (FR-4.6).
@@ -18,6 +18,8 @@ pub struct Archive {
 pub struct Asked<'a> {
     pub model: &'a ModelId,
     pub step: Id,
+    /// How sensitive the session is.
+    pub data_class: Option<DataClass>,
 }
 
 /// Records what a call made and tells the model the identifiers. The model and step come from the

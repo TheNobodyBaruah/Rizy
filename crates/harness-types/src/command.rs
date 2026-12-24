@@ -23,6 +23,8 @@ pub struct Command {
     pub stdin: Vec<u8>,
     /// How long it may take. Without one a default applies: there is always a limit.
     pub timeout: Option<Duration>,
+    /// Bytes of memory that it may use, instead of the sandbox's usual limit.
+    pub memory: Option<u64>,
     /// Whether it could be hostile, such as code from a stranger or a model. Then it runs in a
     /// virtual machine or not at all.
     pub untrusted: bool,

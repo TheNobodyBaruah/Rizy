@@ -100,6 +100,10 @@ pub struct Outbound {
 /// nothing is sent.
 pub type Recorder = Arc<dyn Fn(&Outbound) -> Result<(), String> + Send + Sync>;
 
+/// Is given what a program writes to its output and its errors, while it runs and without a limit on
+/// the amount. Real credentials are taken out first. It must not block.
+pub type Watcher = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 /// One way to keep a program apart from the machine.
 ///
 /// An implementation must never run the program in any other way than the one its tier names.
@@ -122,8 +126,21 @@ pub trait Sandbox: Send + Sync {
 
     /// Runs a program and waits for it. A program that fails is not an error. Dropping the future
     /// stops the program and everything it started.
-    fn run(&self, command: Command, record: Recorder)
-    -> BoxFuture<'_, Result<Ended, SandboxError>>;
+    fn run(
+        &self,
+        command: Command,
+        record: Recorder,
+    ) -> BoxFuture<'_, Result<Ended, SandboxError>> {
+        self.run_watched(command, record, Arc::new(|_| {}))
+    }
+
+    /// The same, but the program's output can be followed while it runs.
+    fn run_watched(
+        &self,
+        command: Command,
+        record: Recorder,
+        watcher: Watcher,
+    ) -> BoxFuture<'_, Result<Ended, SandboxError>>;
 }
 
 /// Where security decisions are written down. What cannot be written down must not happen.

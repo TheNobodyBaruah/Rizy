@@ -1790,6 +1790,11 @@ dependencies = [
  "harness-layering",
  "harness-sandbox",
  "harness-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

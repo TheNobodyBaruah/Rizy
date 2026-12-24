@@ -192,6 +192,13 @@ async fn some_commands_are_refused_before_a_machine_starts() {
             "real credential",
         ),
         (with_host("evil.example.com"), "network.hosts"),
+        (
+            Command {
+                memory: Some(u64::MAX),
+                ..command("true")
+            },
+            "MB of memory",
+        ),
         (folder("/proc"), "belongs to the system"),
     ] {
         match machine.run(asked, silent()).await {
@@ -199,6 +206,37 @@ async fn some_commands_are_refused_before_a_machine_starts() {
             other => panic!("{reason}: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "needs /dev/kvm, which the hooks do not have"]
+async fn output_of_a_machine_can_be_watched_while_it_runs() {
+    let home = tempfile::tempdir().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watcher = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |part: &[u8]| seen.lock().unwrap().push((Instant::now(), text(part))))
+    };
+    let command = script("bash", "echo first; sleep 1; echo last");
+    let ended = machine(home.path())
+        .run_watched(command, silent(), watcher)
+        .await;
+    let over = Instant::now();
+    assert_eq!(ended.unwrap().code, 0);
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen[0].1.contains("first"), "{seen:?}");
+    assert!(over - seen[0].0 > Duration::from_millis(800), "{seen:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs /dev/kvm, which the hooks do not have"]
+async fn a_command_can_have_a_machine_with_its_own_size() {
+    let home = tempfile::tempdir().unwrap();
+    let mut look = script("bash", "grep MemTotal /proc/meminfo | tr -dc 0-9");
+    look.memory = Some(400 << 20);
+    let ended = run(&machine(home.path()), look).await;
+    let kilobytes: u64 = text(&ended.stdout).parse().unwrap();
+    assert!((250 << 10..400 << 10).contains(&kilobytes), "{kilobytes}");
 }
 
 #[tokio::test]

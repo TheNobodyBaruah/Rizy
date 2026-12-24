@@ -2,7 +2,8 @@
 
 use crate::{
     BoxFuture, Command, Credentials, Ended, Gate, Network, Recorder, Sandbox, SandboxError, Tier,
-    credentials,
+    Watcher,
+    credentials::{self, Live},
     gate::Task,
     grants, syscalls,
     way_out::{PORT, receive},
@@ -126,6 +127,8 @@ pub struct Limits {
     pub timeout: Duration,
     /// Bytes of memory: for all processes together with cgroups, or else for each of them.
     pub memory: u64,
+    /// The most memory that a command may ask for instead.
+    pub most_memory: u64,
     /// Processes and threads at the same time.
     pub processes: u32,
     /// Bytes kept of its output, and as many of its errors. The rest is dropped.
@@ -139,9 +142,26 @@ impl Default for Limits {
         Self {
             timeout: Duration::from_secs(120),
             memory: 2 << 30,
+            most_memory: 2 << 30,
             processes: 256,
             output: 4 << 20,
             scratch: 256 << 20,
+        }
+    }
+}
+
+impl Limits {
+    /// How much memory a command gets.
+    pub(crate) fn memory_for(&self, command: &Command) -> Result<u64, SandboxError> {
+        match command.memory {
+            Some(asked) if asked > self.most_memory => Err(SandboxError::Refused {
+                reason: format!(
+                    "it asks for {} MB of memory, and at most {} MB are allowed",
+                    asked >> 20,
+                    self.most_memory >> 20
+                ),
+            }),
+            asked => Ok(asked.unwrap_or(self.memory)),
         }
     }
 }
@@ -185,7 +205,7 @@ impl ProcessSandbox {
     /// for each of them, and the number of processes is limited.
     pub async fn uses_cgroups(&self) -> bool {
         let look = || async {
-            let mut trial = self.systemd();
+            let mut trial = self.systemd(self.limits.memory);
             trial.arg("/usr/bin/true").stdin(Stdio::null());
             trial.stdout(Stdio::null()).stderr(Stdio::null());
             let ended = timeout(CHECK_LIMIT, trial.status()).await;
@@ -198,7 +218,7 @@ impl ProcessSandbox {
     }
 
     /// Runs what follows with limits on all of it together.
-    pub(crate) fn systemd(&self) -> Process {
+    pub(crate) fn systemd(&self, memory: u64) -> Process {
         let mut process = Process::new("/usr/bin/systemd-run");
         process.args(["--user", "--scope", "--quiet", "--collect"]);
         // Otherwise it replaces `$` expressions in the program's arguments. Versions that do not
@@ -207,7 +227,7 @@ impl ProcessSandbox {
         // Otherwise the arguments become the description, which ends up in the system's log.
         process.arg("--description=Rizy sandbox");
         for limit in [
-            format!("MemoryMax={}", self.limits.memory),
+            format!("MemoryMax={memory}"),
             "MemorySwapMax=0".into(),
             // Otherwise systemd stops bubblewrap too, before it can say what happened.
             "OOMPolicy=continue".into(),
@@ -254,9 +274,10 @@ impl ProcessSandbox {
         let files = Files::new(&options, &filter);
         let files = files.map_err(|error| Self::unavailable(error.to_string()))?;
 
+        let memory = self.limits.memory_for(command)?;
         let cgroups = self.uses_cgroups().await;
         let mut process = if cgroups {
-            let mut process = self.systemd();
+            let mut process = self.systemd(memory);
             process.arg(&self.program);
             process
         } else {
@@ -275,7 +296,7 @@ impl ProcessSandbox {
         process.args(["/usr/bin/prlimit", "--core=0"]);
         process.arg(format!("--nproc={}", self.limits.processes));
         if !cgroups {
-            process.arg(format!("--as={}", self.limits.memory));
+            process.arg(format!("--as={memory}"));
         }
         process.arg("--").arg(&command.program).args(&command.args);
         process.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -353,6 +374,7 @@ impl ProcessSandbox {
         command: Command,
         limit: Duration,
         record: Recorder,
+        watcher: &Watcher,
     ) -> Result<Ended, SandboxError> {
         let deadline = Instant::now() + limit;
         let Running {
@@ -364,6 +386,11 @@ impl ProcessSandbox {
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let mut ended = Ended::default();
         let (mut more_out, mut more_err) = (false, false);
+        let mut values = self.credentials.values();
+        let own = gate.iter().flat_map(|open| open.gate.values());
+        values.extend(own.map(<[u8]>::to_vec));
+        let (mut live_out, mut live_err) =
+            (Live::new(watcher, &values), Live::new(watcher, &values));
         let status = {
             let feed = async {
                 if let Some(mut stdin) = stdin {
@@ -375,8 +402,20 @@ impl ProcessSandbox {
             let mut talk = pin!(async {
                 tokio::join!(
                     feed,
-                    read(stdout, keep, &mut ended.stdout, &mut more_out),
-                    read(stderr, keep, &mut ended.stderr, &mut more_err),
+                    read(
+                        stdout,
+                        keep,
+                        &mut ended.stdout,
+                        &mut more_out,
+                        &mut live_out
+                    ),
+                    read(
+                        stderr,
+                        keep,
+                        &mut ended.stderr,
+                        &mut more_err,
+                        &mut live_err
+                    ),
                 )
             });
             let mut is_silent = false;
@@ -397,6 +436,8 @@ impl ProcessSandbox {
                 }
             }
         };
+        live_out.finish();
+        live_err.finish();
         ended.truncated = more_out || more_err;
         for text in [&mut ended.stdout, &mut ended.stderr] {
             self.credentials.redact(text);
@@ -452,7 +493,7 @@ impl Sandbox for ProcessSandbox {
         let nothing: Recorder = Arc::new(|_| Err("only a trial".into()));
         Box::pin(async {
             let ended = self
-                .execute(Command::new("true"), CHECK_LIMIT, nothing)
+                .execute(Command::new("true"), CHECK_LIMIT, nothing, &nobody())
                 .await?;
             if ended.code == 0 {
                 Ok(())
@@ -468,18 +509,24 @@ impl Sandbox for ProcessSandbox {
         self.network.hosts()
     }
 
-    fn run(
+    fn run_watched(
         &self,
         command: Command,
         record: Recorder,
+        watcher: Watcher,
     ) -> BoxFuture<'_, Result<Ended, SandboxError>> {
         let limit = command.timeout.unwrap_or(self.limits.timeout);
         Box::pin(async move {
             Tier::Process.admit(&command)?;
             check_secrets(&command)?;
-            self.execute(command, limit, record).await
+            self.execute(command, limit, record, &watcher).await
         })
     }
+}
+
+/// For output that nobody follows.
+pub(crate) fn nobody() -> Watcher {
+    Arc::new(|_| {})
 }
 
 struct Running {
@@ -617,6 +664,7 @@ pub(crate) async fn read(
     keep: usize,
     into: &mut Vec<u8>,
     has_more: &mut bool,
+    live: &mut Live,
 ) {
     let Some(mut from) = from else { return };
     let mut buffer = vec![0; 8192];
@@ -624,5 +672,6 @@ pub(crate) async fn read(
         let room = keep.saturating_sub(into.len()).min(length);
         into.extend(&buffer[..room]);
         *has_more |= room < length;
+        live.write(&buffer[..length]);
     }
 }

@@ -66,6 +66,10 @@ Systemd is told not to replace `$` expressions in arguments, not to log the argu
 the sandbox when one process runs out of memory. By default it does all three. Both ways are limits, so changing from one to
 the other is not a fallback to running unprotected.
 
+**A command can ask for its own amount of memory,** up to `Limits::most_memory`, which the caller cannot change.
+More is refused, not reduced. Since phase 5, output can also be followed while a program runs, without the known
+credentials ([0009](0009-jobs.md)).
+
 **Tools reach files through the core too,** with `ToolContext::open_file` and `replace_file`. The
 kernel resolves each path inside the agent's folder, so nothing can be exchanged between a check and
 the use. Private files are refused by their real name, not the one that was asked for. Files are

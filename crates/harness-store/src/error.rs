@@ -44,6 +44,9 @@ pub enum StoreError {
     /// The session has no such entry.
     #[error("the session has no entry {0}")]
     UnknownEntry(Id),
+    /// There is no such job.
+    #[error("there is no job {0}")]
+    UnknownJob(Id),
     /// The data has no representation in the file.
     #[error("this cannot be stored: {0}")]
     Unstorable(#[from] serde_json::Error),
@@ -55,6 +58,12 @@ pub enum StoreError {
     Corrupt {
         /// The file.
         path: PathBuf,
+    },
+    /// It is larger than was agreed.
+    #[error("this is larger than {most} bytes")]
+    TooLarge {
+        /// How many bytes were allowed.
+        most: u64,
     },
     /// An artefact cannot follow from something without a record.
     #[error("no artefact {0} is recorded")]

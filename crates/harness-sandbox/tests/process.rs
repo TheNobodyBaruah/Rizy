@@ -7,8 +7,16 @@
 mod common;
 
 use common::{KEY, VARIABLE, World};
-use harness_sandbox::{Command, Credentials, Ended, Network, ProcessSandbox, Recorder, Sandbox};
-use std::{fs, net::TcpListener, path::Path, sync::Arc, time::Duration};
+use harness_sandbox::{
+    Command, Credentials, Ended, Network, ProcessSandbox, Recorder, Sandbox, SandboxError,
+};
+use std::{
+    fs,
+    net::TcpListener,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -37,6 +45,94 @@ fn text(bytes: &[u8]) -> String {
 async fn run(sandbox: &ProcessSandbox, command: Command) -> Ended {
     let ended = sandbox.run(command, silent()).await;
     ended.expect("this test needs a working bubblewrap")
+}
+
+/// Runs a program, and returns what a watcher saw and when.
+async fn watch(sandbox: &ProcessSandbox, command: Command) -> (Ended, Vec<(Instant, String)>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let watcher = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |part: &[u8]| seen.lock().unwrap().push((Instant::now(), text(part))))
+    };
+    let ended = sandbox.run_watched(command, silent(), watcher).await;
+    let ended = ended.expect("this test needs a working bubblewrap");
+    let seen = seen.lock().unwrap().clone();
+    (ended, seen)
+}
+
+#[tokio::test]
+async fn output_can_be_watched_while_the_program_runs() {
+    let home = tempfile::tempdir().unwrap();
+    let command = script("bash", "echo first; echo problem >&2; sleep 1; echo last");
+    let (ended, seen) = watch(&sandbox(home.path()), command).await;
+    let over = Instant::now();
+    let when = |what: &str| seen.iter().find(|(_, part)| part.contains(what)).unwrap().0;
+    assert!(
+        over - when("first") > Duration::from_millis(800),
+        "{seen:?}"
+    );
+    assert!(
+        over - when("problem") > Duration::from_millis(800),
+        "{seen:?}"
+    );
+    assert!(when("last") > when("first"), "{seen:?}");
+    assert_eq!(text(&ended.stdout), "first\nlast\n");
+}
+
+/// What is dropped from the result because it is too long can still be watched.
+#[tokio::test]
+async fn a_watcher_sees_all_output() {
+    let home = tempfile::tempdir().unwrap();
+    let mut sandbox = sandbox(home.path());
+    sandbox.limits.output = 10;
+    let (ended, seen) = watch(&sandbox, script("bash", "seq 1 5000")).await;
+    let seen: String = seen.into_iter().map(|(_, part)| part).collect();
+    assert!(ended.truncated);
+    assert!(seen.ends_with("4999\n5000\n"), "{}", seen.len());
+}
+
+#[tokio::test]
+async fn a_watcher_sees_no_credentials_either() {
+    let home = tempfile::tempdir().unwrap();
+    let mut sandbox = sandbox(home.path());
+    let settings =
+        format!("[sandbox]\ncredentials = true\ncredential_variables = [\"{VARIABLE}\"]");
+    sandbox.credentials = Credentials::load(&settings, "").unwrap();
+    // In two parts, so that neither of them is the key.
+    let work =
+        format!("printf '%s' \"${{{VARIABLE}:0:9}}\"; sleep 0.3; echo \"${{{VARIABLE}:9}} end\"");
+    let (_, seen) = watch(&sandbox, script("bash", &work)).await;
+    let seen: String = seen.into_iter().map(|(_, part)| part).collect();
+    assert!(seen.ends_with(" end\n"), "{seen:?}");
+    assert!(!seen.contains(&KEY[..9]), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_command_can_have_its_own_memory_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let mut sandbox = sandbox(home.path());
+    sandbox.limits.memory = 200 << 20;
+    let take = "import sys; block = bytearray(400 << 20); print(len(block))";
+    let mut command = script("python3", take);
+    assert_ne!(run(&sandbox, command.clone()).await.code, 0);
+    command.memory = Some(1 << 30);
+    assert_eq!(run(&sandbox, command.clone()).await.code, 0);
+    sandbox.limits.memory = 2 << 30;
+    command.memory = Some(200 << 20);
+    assert_ne!(run(&sandbox, command).await.code, 0);
+}
+
+/// Otherwise a tool could give itself all the memory there is.
+#[tokio::test]
+async fn a_command_cannot_ask_for_more_memory_than_the_user_allows() {
+    let home = tempfile::tempdir().unwrap();
+    let sandbox = sandbox(home.path());
+    let mut command = script("bash", "true");
+    command.memory = Some(sandbox.limits.most_memory + 1);
+    match sandbox.run(command, silent()).await {
+        Err(SandboxError::Refused { reason }) => assert!(reason.contains("memory"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 async fn alone(command: Command) -> Ended {

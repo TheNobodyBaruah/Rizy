@@ -1,0 +1,373 @@
+//! An agent that hands heavy work to the compute fabric (FR-7.1).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use common::*;
+use harness_compute::{
+    Backend, BackendError, BoxFuture, Finished, JobSpec, Jobs, Launch, LaunchId, Local, Look,
+    Settings, State,
+};
+use harness_core::{Archive, Outcome, StoredAudit, job_tools};
+use harness_sandbox::{MachineFiles, MicroVm, ProcessSandbox};
+use harness_store::{ContentHash, ContentStore, DataClass, Database, Id, Manifest, Origin, Record};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::TempDir;
+
+/// A backend that needs no time. Each output is a copy of the job's input, if it has one.
+struct Quick {
+    content: ContentStore,
+    specs: Mutex<Vec<JobSpec>>,
+    ending: Option<Finished>,
+}
+
+impl Backend for Quick {
+    fn name(&self) -> &'static str {
+        "quick"
+    }
+
+    fn is_remote(&self) -> bool {
+        false
+    }
+
+    fn poll_every(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+
+    fn accept(&self, _: &JobSpec) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn place(&self, _: &JobSpec) -> Value {
+        json!({ "sandbox_tier": "microvm" })
+    }
+
+    fn launch(&self, launch: Launch) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.specs.lock().unwrap().push((*launch.spec).clone());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn look(&self, _: LaunchId, from: u64) -> BoxFuture<'_, Result<Look, BackendError>> {
+        let specs = self.specs.lock().unwrap();
+        let state = match (specs.last(), &self.ending) {
+            (None, _) => State::Missing,
+            (Some(_), Some(ending)) => State::Ended(ending.clone()),
+            (Some(spec), None) => {
+                let made = spec.inputs.values().next().copied();
+                let made = made.unwrap_or_else(|| self.content.put(b"made").unwrap());
+                let outputs = spec.outputs.iter().map(|name| (name.clone(), made));
+                let outputs = outputs.collect::<BTreeMap<_, _>>();
+                State::Ended(Finished::Succeeded { outputs })
+            }
+        };
+        let log = b"step 1\nstep 2\n";
+        let log = log
+            .get(usize::try_from(from).unwrap()..)
+            .unwrap_or_default();
+        let log = log.to_vec();
+        Box::pin(async { Ok(Look { log, state }) })
+    }
+
+    fn clear(&self, _: LaunchId) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn let_go(&self, _: LaunchId) {}
+}
+
+struct Lab {
+    _dir: TempDir,
+    archive: Archive,
+    jobs: Arc<Jobs>,
+    quick: Arc<Quick>,
+    database: Arc<Database>,
+}
+
+impl Lab {
+    fn new(ending: Option<Finished>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let content = ContentStore::open(&dir.path().join("content")).unwrap();
+        let quick = Arc::new(Quick {
+            content,
+            specs: Mutex::default(),
+            ending,
+        });
+        Self::with(dir, "quick", quick.clone(), quick)
+    }
+
+    fn with(dir: TempDir, name: &str, backend: Arc<dyn Backend>, quick: Arc<Quick>) -> Self {
+        let content = quick.content.clone();
+        let manifest = Manifest::open(&dir.path().join("manifest")).unwrap();
+        let database = Arc::new(Database::open(&dir.path().join("rizy.db")).unwrap());
+        let settings = Settings {
+            backend: name.into(),
+            lease: Duration::from_secs(60),
+            at_once: 1,
+        };
+        let audit = Arc::new(StoredAudit(database.clone()));
+        let logs = dir.path().join("logs");
+        let jobs = Jobs::new(database.clone(), content.clone(), audit, &logs, settings);
+        Self {
+            _dir: dir,
+            archive: Archive { content, manifest },
+            jobs: Arc::new(jobs.unwrap().with_backend(backend)),
+            quick,
+            database,
+        }
+    }
+
+    /// An agent whose model does this. Each call is another one, as after a restart.
+    async fn agent(&self, class: Option<DataClass>, call: (&'static str, Value)) -> String {
+        let steps = vec![Step::Calls(vec![call])];
+        let mut rig = rig_with(steps, vec![], "", |config| {
+            config.tools = job_tools(&self.jobs, &self.archive);
+            config.archive = Some(self.archive.clone());
+            config.data_class = class;
+        });
+        assert_eq!(rig.run("go").await, Outcome::Done);
+        let transcript = rig.transcript();
+        transcript[transcript.len() - 2].clone()
+    }
+
+    fn raw(&self, content: &[u8]) -> ContentHash {
+        let content = self.archive.content.put(content).unwrap();
+        let from = "the user".into();
+        let record = Record {
+            content,
+            parents: vec![],
+            origin: Origin::Source { from },
+        };
+        let manifest = &self.archive.manifest;
+        manifest.add(&record, &self.archive.content).unwrap()
+    }
+}
+
+fn request(inputs: &Value) -> Value {
+    json!({
+        "program": "simulate", "args": ["--fast"], "inputs": inputs, "outputs": ["path"],
+        "cpus": 1, "memory_mb": 512, "minutes": 5, "why": "to see it move",
+    })
+}
+
+/// The first identifier of a job in a tool's answer.
+fn job_in(said: &str) -> String {
+    let mut words = said.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    let id = words.find(|word| word.len() > 20 && word.parse::<Id>().is_ok());
+    id.unwrap_or_else(|| panic!("no job in {said:?}")).into()
+}
+
+fn artefact_in(said: &str) -> ContentHash {
+    let id = said
+        .split("[artefact ")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next());
+    id.unwrap_or_else(|| panic!("{said}")).parse().unwrap()
+}
+
+#[tokio::test]
+async fn an_agent_submits_a_job_and_another_one_collects_the_result() {
+    let lab = Lab::new(None);
+    let raw = lab.raw(b"start here");
+    let class = Some(DataClass::Internal);
+    let submit = request(&json!({ "start": raw.to_string() }));
+    let said = lab.agent(class, ("job_submit", submit)).await;
+    let job = job_in(&said);
+    let early = lab
+        .agent(class, ("job_result", json!({ "job": job })))
+        .await;
+    assert!(
+        early.starts_with("error: "),
+        "there is nothing yet: {early}"
+    );
+
+    let working = tokio::spawn(lab.jobs.clone().work());
+    let wait = json!({ "job": job, "wait_seconds": 60 });
+    let said = lab.agent(class, ("job_status", wait)).await;
+    assert!(
+        said.contains("succeeded") && said.contains("step 2") && said.contains("microvm"),
+        "{said}"
+    );
+    let said = lab
+        .agent(class, ("job_result", json!({ "job": job })))
+        .await;
+    assert!(
+        said.contains("microvm"),
+        "the tier belongs into the trace: {said}"
+    );
+    working.abort();
+
+    let spec = lab.quick.specs.lock().unwrap()[0].clone();
+    assert!(spec.untrusted, "a model chose this program");
+    assert_eq!(
+        spec.data_class, class,
+        "the session decides that, not the model"
+    );
+    assert_eq!(spec.needs.memory, 512 << 20);
+    assert_eq!(spec.needs.time, Duration::from_secs(300));
+
+    let lineage = lab.archive.manifest.lineage(artefact_in(&said)).unwrap();
+    assert_eq!(lineage.len(), 2);
+    assert_eq!(lineage[1].0, raw, "a result walks back to its raw inputs");
+    let Origin::Tool { settings, why, .. } = &lineage[0].1.origin else {
+        panic!()
+    };
+    assert_eq!(why, "to see it move");
+    assert_eq!(settings["job"]["program"], "simulate");
+    assert_eq!(settings["output"], "path");
+    let audit = lab.database.audit_log().unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|one| one.action == "job_started")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_failed_job_is_an_error_for_the_model() {
+    let reason = "the program ended with code 3".into();
+    let lab = Lab::new(Some(Finished::Failed { reason }));
+    let said = lab.agent(None, ("job_submit", request(&json!({})))).await;
+    let job = job_in(&said);
+    let working = tokio::spawn(lab.jobs.clone().work());
+    let wait = json!({ "job": job, "wait_seconds": 60 });
+    let status = lab.agent(None, ("job_status", wait)).await;
+    working.abort();
+    assert!(
+        status.contains("code 3") && status.contains("step 2"),
+        "{status}"
+    );
+    let result = lab.agent(None, ("job_result", json!({ "job": job }))).await;
+    assert!(
+        result.starts_with("error: ") && result.contains("code 3"),
+        "{result}"
+    );
+}
+
+/// Otherwise a session without protection, which may use a cloud model, could read them.
+#[tokio::test]
+async fn jobs_with_more_sensitive_data_are_out_of_reach() {
+    let lab = Lab::new(None);
+    let class = Some(DataClass::Proprietary);
+    let submit = ("job_submit", request(&json!({})));
+    let job = job_in(&lab.agent(class, submit).await);
+    for class in [None, Some(DataClass::Public), Some(DataClass::Internal)] {
+        for tool in ["job_status", "job_result", "job_cancel"] {
+            let said = lab.agent(class, (tool, json!({ "job": job }))).await;
+            assert!(said.starts_with("error: "), "{tool}: {said}");
+            assert!(
+                said.contains("proprietary") && !said.contains("simulate"),
+                "{said}"
+            );
+        }
+    }
+    let id = job.parse().unwrap();
+    assert!(!lab.database.job(id).unwrap().unwrap().is_cancelled);
+    let said = lab
+        .agent(class, ("job_cancel", json!({ "job": job })))
+        .await;
+    assert!(said.starts_with("result: "), "{said}");
+    assert!(lab.database.job(id).unwrap().unwrap().is_cancelled);
+}
+
+#[tokio::test]
+async fn an_input_without_a_record_is_refused() {
+    let lab = Lab::new(None);
+    let content = lab.archive.content.put(b"from nowhere").unwrap();
+    let submit = request(&json!({ "start": content.to_string() }));
+    let said = lab.agent(None, ("job_submit", submit)).await;
+    assert!(
+        said.starts_with("error: ") && said.contains("no artefact"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn nonsense_is_answered_and_does_not_end_the_run() {
+    let lab = Lab::new(None);
+    let unknown = Id::generate().to_string();
+    for job in ["nonsense", &unknown] {
+        for tool in ["job_status", "job_result", "job_cancel"] {
+            let said = lab.agent(None, (tool, json!({ "job": job }))).await;
+            assert!(
+                said.starts_with("error: ") && said.contains("job"),
+                "{tool}: {said}"
+            );
+        }
+    }
+}
+
+/// The exit criterion of FR-7.1, with the real thing.
+#[tokio::test]
+#[ignore = "needs /dev/kvm, which the hooks do not have"]
+async fn a_short_simulation_runs_in_a_sandbox_and_its_trajectory_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let folder = std::env::var_os("RIZY_VM_FILES").map(PathBuf::from);
+    let usual = || Path::new(&std::env::var_os("HOME").unwrap()).join(".cache/rizy-vm");
+    let files = MachineFiles::in_folder(&folder.unwrap_or_else(usual));
+    let mut outer = ProcessSandbox::new(&home);
+    outer.cgroups = Some(std::env::var_os("RIZY_TEST_CGROUPS").is_some());
+    let content = ContentStore::open(&dir.path().join("content")).unwrap();
+    let machine = Arc::new(MicroVm::new(outer, files));
+    let work = dir.path().join("work");
+    let local = Local::new(&work, &home, content.clone(), vec![machine]);
+    let quick = Arc::new(Quick {
+        content,
+        specs: Mutex::default(),
+        ending: None,
+    });
+    let lab = Lab::with(dir, "local", Arc::new(local), quick);
+    let raw = lab.raw(b"0.5 0.0");
+
+    // A weight on a spring, in 1000 small steps.
+    let simulation = "
+place, speed = map(float, open('in/start').read().split())
+with open('out/path', 'w') as path:
+    for step in range(1000):
+        speed -= place * 0.01
+        place += speed * 0.01
+        path.write(f'{step} {place:.9f}\\n')
+print('finished')
+";
+    let submit = json!({
+        "program": "python3", "args": ["-c", simulation], "inputs": { "start": raw.to_string() },
+        "outputs": ["path"], "cpus": 1, "memory_mb": 512, "minutes": 1, "why": "to see it move",
+    });
+    let job = job_in(&lab.agent(None, ("job_submit", submit)).await);
+    let working = tokio::spawn(lab.jobs.clone().work());
+    let wait = json!({ "job": job, "wait_seconds": 60 });
+    let said = lab.agent(None, ("job_status", wait)).await;
+    working.abort();
+    assert!(
+        said.contains("succeeded") && said.contains("finished"),
+        "{said}"
+    );
+    let said = lab.agent(None, ("job_result", json!({ "job": job }))).await;
+    let lineage = lab.archive.manifest.lineage(artefact_in(&said)).unwrap();
+    assert_eq!(lineage[1].0, raw);
+    let path = lab.archive.content.get(lineage[0].1.content).unwrap();
+    let path = String::from_utf8(path).unwrap();
+    assert_eq!(path.lines().count(), 1000);
+    // After 10 units of time it is at 0.5 * cos(10).
+    let last: f64 = path
+        .lines()
+        .last()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((last - 0.5 * 10_f64.cos()).abs() < 0.01, "{last}");
+}
