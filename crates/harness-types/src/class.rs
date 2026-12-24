@@ -19,6 +19,27 @@ pub enum DataClass {
 impl DataClass {
     /// Every class, least sensitive first.
     pub const ALL: [Self; 3] = [Self::Public, Self::Internal, Self::Proprietary];
+
+    /// Whether a session of the class `own` may learn about data of the class `data`. What nobody has
+    /// classified could be anything, so only a session like that itself may, or one that may
+    /// see everything.
+    pub fn may_see(own: Option<Self>, data: Option<Self>) -> bool {
+        match data {
+            Some(data) => data <= own.unwrap_or(Self::Public),
+            None => matches!(own, None | Some(Self::Proprietary)),
+        }
+    }
+
+    /// The class of something made from several parts: that of the most sensitive one. `None` means
+    /// that nobody knows, and then nobody knows the whole either, unless it can get no worse.
+    pub fn of_all(parts: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
+        let (mut most, mut is_known) = (None, true);
+        for part in parts {
+            is_known &= part.is_some();
+            most = most.max(part);
+        }
+        most.filter(|most| is_known || *most == Self::Proprietary)
+    }
 }
 
 impl fmt::Display for DataClass {

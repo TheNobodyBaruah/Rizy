@@ -19,8 +19,8 @@ Written on 2026-12-24, last changed in phase 5. This is the overview: the reason
 | 4 Safety, part 4: virtual machines | FR-6.4, without graphics cards | merged, pull request 10 |
 | 5 Compute fabric, part 1: jobs on this computer | FR-7.1, 7.2 | merged, pull request 11 |
 | 5 Compute fabric, part 2: chunks and checkpoints, the parity suite | FR-7.3, start of 7.6 | merged, pull request 12 |
-| 5 Compute fabric, part 3: asking before spending | FR-7.5 | on `phase-5-approval` |
-| 5 Compute fabric, part 4: Google Colab | FR-7.4 | planned |
+| 5 Compute fabric, part 3: asking before spending | FR-7.5 | merged, pull request 13 |
+| 5 Compute fabric, part 4: Google Colab, without graphics cards | FR-7.4 | on `phase-5-colab` |
 | 5 Compute fabric, part 5: one paid service or a cluster | rest of FR-7.4 and 7.6 | planned, the user chooses which |
 | Sandbox for graphics cards | the rest of FR-6.4 | open; programs that need one are refused |
 
@@ -54,7 +54,9 @@ the interfaces come in phase 7.
 - There is no real GPU sandbox until there is a machine to test it on. GPU jobs are refused.
 - Phase 5 is split into five pull requests. Asking before spending comes before anything that can cost money.
 - Jobs that cost anything at all, or that can take more than an hour, need the user's yes. Both limits can be changed.
-- Jobs with proprietary data never leave this computer.
+- Jobs with proprietary or unclassified data do not leave this computer, except to Google Colab. The user allowed that
+  for now; the switch is `Colab::takes_private`.
+- Programs that a model submits do not run on Google Colab until the user allows it (`Colab::takes_untrusted`).
 - The Anthropic adapter stays marked as untested against the real service.
 
 ## Design decisions
@@ -71,6 +73,8 @@ the interfaces come in phase 7.
 | Sandboxes | Without a working sandbox no tool runs. The core decides that, not the tool. | [0008](adr/0008-sandboxes.md) |
 | Jobs | Written down before they start, and owned by one process at a time. Where they run is a setting, not part of the job. | [0009](adr/0009-jobs.md) |
 | Approval | Checked before every start of a job. A yes covers an amount. Only interfaces can give it, never an agent, and silence is never a yes. | [0009](adr/0009-jobs.md) |
+| Google Colab | For exploration and teaching. The program gets no network and no rights, or it does not run. A computer that is not ours is never stopped. | [0010](adr/0010-colab.md) |
+| Data classes | A result is as sensitive as the most sensitive thing it was made from. What nobody has classified leaves this computer only for Colab. | [0010](adr/0010-colab.md), [30](prd-changes.md) |
 
 Published trace formats in `docs/schemas/` and their fixtures never change. A change needs a new
 version with its own files. CI checks this on pull requests.
@@ -113,7 +117,15 @@ version with its own files. CI checks this on pull requests.
   user's service `user@1000` did not start.
 - **Jobs.** No command submits or runs them yet. Nothing deletes old job logs or old results. The number of
   processors is told to the program, not enforced, and nothing limits how much disk a running job fills.
-- **Backend parity.** The suite covers this computer and a simulated service. Colab and paid services join it with
-  parts 4 and 5.
+- **Backend parity.** The suite covers this computer, a simulated service, and Colab with a program that pretends to be
+  `colab`. A paid service joins it with part 5.
+- **Colab with a graphics card.** Never tried on a real one. It is not known whether the network filter disturbs CUDA. If it
+  does, such jobs are refused and never run on the processor instead.
+- **Colab for real.** On 2026-12-24 the user ran `the_real_colab_does_the_same` twice. All checks of rights, network, files and
+  leftovers passed. That a chunk interrupted halfway is repeated there is NOT PROVEN: the first run took the computer away
+  too late, and in the second one Colab had no computer left (HTTP 503). The test has to be run again.
+- **Colab's refusals.** A refused second computer and a full service are recorded from the real service. The answer for an
+  unavailable graphics card is known only from the source of its program.
+- **Files without a data class.** Those stored before part 4 of phase 5 have none, and no command can add one yet.
 - **Local model servers.** They are found, but not registered while running (FR-2.4).
 - **Reference databases and InChIKeys.** They come with FR-10.

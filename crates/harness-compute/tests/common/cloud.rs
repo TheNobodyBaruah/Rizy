@@ -16,7 +16,7 @@ use std::{
     process::{Child, Stdio},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -143,6 +143,12 @@ pub struct Cloud {
     pub reclaims: fn(u32) -> bool,
     /// What each launch costs at most.
     pub price: Mutex<Price>,
+    /// Launches by number that fail without a clear reason.
+    pub breaks: fn(u32) -> bool,
+    /// When something was asked of it.
+    pub asked: Mutex<Vec<Instant>>,
+    /// How many more times it has no computer to give.
+    pub is_full: AtomicU32,
     /// While this is set, nothing can be deleted.
     pub is_stuck: AtomicBool,
     /// What each launch had to fetch.
@@ -157,6 +163,9 @@ impl Cloud {
             content,
             reclaims: |_| false,
             price: Mutex::new(Price::Free),
+            breaks: |_| false,
+            asked: Mutex::default(),
+            is_full: AtomicU32::new(0),
             is_stuck: AtomicBool::new(false),
             fetched: Mutex::default(),
             rented: Mutex::default(),
@@ -177,6 +186,15 @@ impl Cloud {
             return Err(refused("a newer launch is known".into()));
         }
         *newest = launch.id.number;
+        self.asked.lock().unwrap().push(Instant::now());
+        if (self.breaks)(launch.id.number) {
+            return Err(BackendError::Later("something odd".into()));
+        }
+        let left = self.is_full.load(Ordering::SeqCst);
+        if left > 0 {
+            self.is_full.store(left - 1, Ordering::SeqCst);
+            return Err(BackendError::Busy("all computers are taken".into()));
+        }
         let folder = tempfile::tempdir().unwrap();
         for part in ["in", "out"] {
             fs::create_dir(folder.path().join(part)).unwrap();
@@ -269,8 +287,8 @@ impl Backend for Cloud {
         Ok(())
     }
 
-    fn price(&self, _: &JobSpec) -> Price {
-        *self.price.lock().unwrap()
+    fn price<'a>(&'a self, _: &'a JobSpec) -> BoxFuture<'a, Result<Price, BackendError>> {
+        Box::pin(async { Ok(*self.price.lock().unwrap()) })
     }
 
     fn place(&self, _: &JobSpec) -> Value {

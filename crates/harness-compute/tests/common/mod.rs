@@ -4,16 +4,21 @@
 
 #[cfg(target_os = "linux")]
 mod cloud;
+#[cfg(target_os = "linux")]
+mod colab;
 
 #[cfg(target_os = "linux")]
 #[allow(unused_imports, reason = "not every test program needs them")]
 pub use cloud::{Cloud, Open};
+#[cfg(target_os = "linux")]
+#[allow(unused_imports, reason = "not every test program needs it")]
+pub use colab::World;
 use harness_compute::{
     Approver, AskAbove, Backend, BackendError, BoxFuture, Finished, JobEnd, JobSpec, JobState,
     Jobs, Launch, LaunchId, Local, Look, Most, Needs, Price, Settings, State,
 };
 use harness_sandbox::{AuditLog, Command, Ended, Recorder, Sandbox, SandboxError, Tier, Watcher};
-use harness_store::{ContentHash, ContentStore, Database, Id};
+use harness_store::{ContentHash, ContentStore, DataClass, Database, Id};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -191,8 +196,8 @@ impl Backend for Far {
         Ok(())
     }
 
-    fn price(&self, _: &JobSpec) -> Price {
-        Price::Free
+    fn price<'a>(&'a self, _: &'a JobSpec) -> BoxFuture<'a, Result<Price, BackendError>> {
+        Box::pin(async { Ok(Price::Free) })
     }
 
     fn place(&self, _: &JobSpec) -> Value {
@@ -344,7 +349,9 @@ pub fn spec(program: &str) -> JobSpec {
         gpu: None,
         time: Duration::from_secs(20),
     };
-    JobSpec::new(program, needs)
+    let mut spec = JobSpec::new(program, needs);
+    spec.data_class = Some(DataClass::Public);
+    spec
 }
 
 pub fn script(script: &str) -> JobSpec {

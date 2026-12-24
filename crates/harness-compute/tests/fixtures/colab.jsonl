@@ -1,0 +1,14 @@
+{"args": ["version"], "exit": 0, "out": "Version: 0.8.1\n", "err": ""}
+{"args": ["usage"], "exit": 0, "out": "Current balance: 0.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n", "err": ""}
+{"args": ["new", "-s", "rizy-JOB"], "exit": 0, "out": "[colab] Creating session 'rizy-JOB'...\n[colab] Session READY.\n", "err": ""}
+{"args": ["usage"], "exit": 0, "out": "Current balance: 0.00 compute units\nUsage rate: 0.08/hr\nActive assignments: 1\n", "err": ""}
+{"args": ["usage"], "exit": 1, "out": "Enter the authorization code: ", "err": "Warning: Could not read the OAuth SECRET from the OS keyring (Item does not exist!).\n\nTo authorize colab-cli, visit this URL in any browser:\n\n  ADDRESS\n\nAfter approving, Google will display an authorization code.\n[colab] Warning: failed to fetch compute-unit info: EOF when reading a line\n"}
+{"args": ["sessions"], "exit": 0, "out": "[rizy-JOB] ENDPOINT | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n", "err": ""}
+{"args": ["upload", "-s", "rizy-JOB", "FOLDER/send/3", "/content/rizy-cut.py"], "exit": 0, "out": "[colab] Uploaded 'FOLDER/send/3' to '/content/rizy-cut.py'\n", "err": ""}
+{"args": ["new", "-s", "rizy-JOB"], "exit": 1, "out": "[colab] Creating session 'rizy-JOB'...\n", "err": "[colab] Allocation refused (precondition failed). This can mean too many active sessions, or a temporary usage or capacity limit for the requested runtime. Run `colab stop` to free up a session, wait and retry, or try a different accelerator.\n"}
+{"args": ["download", "-s", "rizy-JOB", "/content/rizy/status", "FOLDER/got.status"], "exit": 1, "out": "[colab] Download failed: File or directory not found: /content/rizy/status\n", "err": ""}
+{"args": ["download", "-s", "rizy-JOB", "/content/rizy/status", "FOLDER/got.status"], "exit": 0, "out": "[colab] Downloaded '/content/rizy/status' to 'FOLDER/got.status'\n", "err": ""}
+{"args": ["stop", "-s", "ENDPOINT"], "exit": 0, "out": "[colab] Stopping session 'ENDPOINT'...\n[colab] Session terminated.\n", "err": ""}
+{"args": ["sessions"], "exit": 0, "out": "[colab] No active sessions found on server.\n", "err": ""}
+{"args": ["sessions"], "exit": 0, "out": "[colab] Pruned 1 stale local session(s).\n[colab] No active sessions found on server.\n", "err": ""}
+{"args": ["new", "-s", "rizy-JOB"], "exit": 1, "out": "[colab] Creating session 'rizy-JOB'...\n", "err": "[colab] Backend returned HTTP 503 while allocating CPU. If this is a newly entitled or first-time Colab account, open ADDRESS once in a browser to accept the Colab Terms of Service. Otherwise, capacity for this runtime may be temporarily unavailable; wait and retry, try another accelerator, or check `colab sessions`.\n"}

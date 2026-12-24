@@ -175,7 +175,7 @@ hosts = ["huggingface.co"]
 | | |
 | --- | --- |
 | **The PRD says** | A data class can keep a session away from cloud models (FR-3.6). It says nothing about jobs. |
-| **We do** | Each job carries the class of its session. A job with proprietary data is refused if the settings send jobs to another computer. |
+| **We do** | Each job carries the class of its session. A job with proprietary data is refused if the settings send jobs to another computer. Google Colab is an exception, see 30. |
 | **Why** | A service that runs a job gets its input files. That is the same data as in a prompt, and usually more of it. |
 | **The price** | Such work can only use what this computer can do. There is no switch for a cluster of your own yet. |
 
@@ -287,3 +287,49 @@ hosts = ["huggingface.co"]
 | **We do** | It counts. A job without an answer expires like any other job that is not done in time. |
 | **Why** | A yes to a forgotten question should not start something weeks later that nobody needs any more. |
 | **The price** | Whoever answers late has to submit the job again. Whoever answers just in time can pay for a job that then expires halfway. |
+
+### 30. Every stored result has a data class
+
+| | |
+| --- | --- |
+| **The PRD says** | A session can have a data class (FR-3.6), and results have a provenance record (FR-4.6). It does not say that results have a class. |
+| **We do** | The record of a result also holds its class: the highest of its session and of everything it was made from. A session cannot use job inputs that are more sensitive than itself. Data without a class is treated like proprietary data: it goes to no other computer unless the user allows it for that service. For Google Colab, the user has allowed all data for now. |
+| **Why** | Otherwise a session with public data could name a proprietary file as the input of a job, and nobody would notice when it leaves this computer. |
+| **What stays** | Old records keep their identifiers and can still be read. Published trace formats are unchanged. |
+| **The price** | Files stored before this have no class. A session with a class cannot use them as inputs of jobs, except one with proprietary data. Google can see what is sent to Colab. The audit log says for each start which class it had. |
+
+### 31. On Colab, a filter for system calls takes the network away
+
+| | |
+| --- | --- |
+| **The PRD says** | Heavy work runs in the same way everywhere (FR-7.1, FR-7.6). It does not say how a job is locked in on Colab. |
+| **We do** | A program there runs without rights and behind a filter that refuses every new connection. If the filter cannot be set, the job does not run. |
+| **Why** | Colab does not allow what we use on this computer (network namespaces). This is the strongest way that a real computer of Colab accepted. |
+| **The price** | One layer less than here: a fault in the kernel of that computer could open a way out. Programs that use local sockets do not work. |
+
+### 32. Results wait on Colab until Rizy fetches them
+
+| | |
+| --- | --- |
+| **The PRD says** | On Colab there is a checkpoint after every chunk, with immediate upload (FR-7.4). |
+| **We do** | Rizy fetches the results as soon as it sees the end of a chunk. If it is closed, they wait there for up to an hour. |
+| **Why** | An upload from there would need a network and a key to a store on a computer that we do not control. Google Drive would need access to the user's files. |
+| **The price** | If Rizy stays closed for longer, or Google takes the computer back before, that chunk is computed again. |
+
+### 33. Programs that a model submits do not run on Colab unless the user allows it
+
+| | |
+| --- | --- |
+| **The PRD says** | Untrusted programs belong in a virtual machine (FR-6.4). A job runs wherever the settings say (FR-7.1). |
+| **We do** | All that a model submits counts as untrusted, and Colab refuses it. A setting, off by default, allows it. |
+| **Why** | A Colab computer is a virtual machine that holds nothing else of the user. But the program shares it with keys of the notebook, and only the filter and the missing rights keep it from them and from the internet. |
+| **The price** | Until the user turns it on, agents cannot use Colab. |
+
+### 34. Only one version of the `colab` program is accepted
+
+| | |
+| --- | --- |
+| **The PRD says** | Colab is used through its official command line program (FR-7.4). |
+| **We do** | Only version 0.8.1 is used. With another one, new jobs are refused, and jobs that exist wait and say why. |
+| **Why** | The program has no fixed format for its answers. Misreading one could start a second computer or leave one running. |
+| **The price** | Each new version has to be checked before Rizy can use it. |

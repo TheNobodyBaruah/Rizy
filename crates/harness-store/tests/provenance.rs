@@ -1,7 +1,7 @@
 //! The provenance manifest (FR-4.6).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use harness_store::{ContentHash, ContentStore, Manifest, Origin, Record, StoreError};
+use harness_store::{ContentHash, ContentStore, DataClass, Manifest, Origin, Record, StoreError};
 use serde_json::json;
 use std::{fs, path::Path, process::Command};
 
@@ -12,6 +12,7 @@ fn source(content: ContentHash) -> Record {
     Record {
         content,
         parents: vec![],
+        data_class: None,
         origin,
     }
 }
@@ -28,6 +29,7 @@ fn made(content: ContentHash, parents: Vec<ContentHash>, tool: &str) -> Record {
     Record {
         content,
         parents,
+        data_class: None,
         origin,
     }
 }
@@ -153,4 +155,23 @@ fn the_manifest_survives_a_branch_and_a_merge() {
     git(&["merge", "-q", "--no-edit", "other"]);
     let both = add(b"both", vec![ours, theirs]);
     assert_eq!(manifest.lineage(both).unwrap().len(), 4);
+}
+
+/// Files of earlier versions say nothing about it, and stay valid.
+#[test]
+fn the_data_class_is_kept_and_old_records_have_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, manifest) = open(dir.path());
+    let content = store.put(b"assay").unwrap();
+    let old = source(content);
+    let text = serde_json::to_string(&old).unwrap();
+    assert!(!text.contains("data_class"), "{text}");
+    let id = manifest.add(&old, &store).unwrap();
+    assert_eq!(manifest.get(id).unwrap().data_class, None);
+    let new = Record {
+        data_class: Some(DataClass::Internal),
+        ..old
+    };
+    let id = manifest.add(&new, &store).unwrap();
+    assert_eq!(manifest.get(id).unwrap(), new);
 }

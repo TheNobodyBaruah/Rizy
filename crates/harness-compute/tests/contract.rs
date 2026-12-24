@@ -426,6 +426,10 @@ async fn protected_data_does_not_leave_this_computer() {
     let far = Arc::new(Far::default());
     let jobs = site.jobs_with(far.clone());
     let mut secret = spec("work");
+    // If nobody knows, it could be.
+    secret.data_class = None;
+    let error = jobs.submit(secret.clone()).await.unwrap_err();
+    assert!(matches!(error, SubmitError::Protected { .. }), "{error}");
     secret.data_class = Some(DataClass::Proprietary);
     let error = jobs.submit(secret.clone()).await.unwrap_err();
     assert!(matches!(error, SubmitError::Protected { .. }), "{error}");
