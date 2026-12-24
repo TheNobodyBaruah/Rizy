@@ -167,3 +167,69 @@ hosts = ["huggingface.co"]
 | **We do** | The tier is selected automatically, but there is no such sandbox yet. So these programs are refused, and never run in a weaker one. |
 | **Why** | It needs hardware and drivers that we could not test with. Something untested would only look safe. |
 | **What is open** | The PRD's test that a GPU workload gets the device and nothing else. FR-6.4 is complete only when that passes. |
+
+## Phase 5, Compute fabric
+
+### 17. Proprietary data does not go to other computers
+
+| | |
+| --- | --- |
+| **The PRD says** | A data class can keep a session away from cloud models (FR-3.6). It says nothing about jobs. |
+| **We do** | Each job carries the class of its session. A job with proprietary data is refused if the settings send jobs to another computer. |
+| **Why** | A service that runs a job gets its input files. That is the same data as in a prompt, and usually more of it. |
+| **The price** | Such work can only use what this computer can do. There is no switch for a cluster of your own yet. |
+
+### 18. On this computer, an interrupted job is started again, not attached again
+
+| | |
+| --- | --- |
+| **The PRD says** | After Rizy was killed, a job is attached again on startup (FR-7.2). |
+| **We do** | That is so for services that go on without us. On this computer the program ends together with Rizy. The job is found again and its program is started again. |
+| **Why** | A sandbox that outlives Rizy would have nobody to enforce its time limit. That it ends with Rizy was decided in phase 4. |
+| **What stays** | No job is lost, and none runs twice at the same time. |
+| **The price** | The work so far is lost until part 2 adds checkpoints. Then only the work since the last one is. |
+
+### 19. An environment that is not there is a reason to refuse
+
+| | |
+| --- | --- |
+| **The PRD says** | A job names a container image or a lock file for its environment (FR-7.1). |
+| **We do** | A job can also say "whatever is installed". On this computer that is the only kind that runs. The others are refused. |
+| **Why** | There is no container program in our sandboxes. Running the job with other programs than it names could give wrong results without anyone noticing. |
+| **The price** | Two computers with different versions installed can give different results for the same job. |
+
+### 20. Jobs have no network
+
+| | |
+| --- | --- |
+| **The PRD says** | The same job submitted twice gives identical results (FR-7.1). It does not mention the network. |
+| **We do** | A job gets its inputs by their hash and reaches nothing else. |
+| **Why** | A download can change from one day to the next. And a job can be started again after a crash, which would repeat its requests. |
+| **The price** | Whatever a program needs has to be an input. |
+
+### 21. A job's time to live includes waiting
+
+| | |
+| --- | --- |
+| **The PRD says** | The time to live is honoured (FR-7.2), without saying what it covers. |
+| **We do** | It counts from the moment the job was submitted, also while Rizy is not running. After it, the job is stopped or not started at all. The time limit of the program is separate. |
+| **Why** | Otherwise a forgotten job could start weeks later. |
+| **The price** | A long queue can use up the time. A week is the default. |
+
+### 22. The number of processors is told, not enforced
+
+| | |
+| --- | --- |
+| **The PRD says** | A job says how many processors it needs (FR-7.1). |
+| **We do** | More than this computer has is refused. Otherwise the program is told the number in `RIZY_CPUS`, and nothing stops it from using more. Memory and time are enforced. |
+| **Why** | Enforcing it needs cgroups, which do not work everywhere, such as in WSL without systemd. |
+| **The price** | A program that ignores the number can slow down the others. |
+
+### 23. The trace does not always hold the sandbox tier of a job
+
+| | |
+| --- | --- |
+| **The PRD says** | The tier of every call is recorded in the trace (FR-6.1). |
+| **We do** | The call that submits a job is recorded with its own tier, `in_process`. The tier of the job itself is in the audit log for each start, and with its results in the store. |
+| **Why** | A job starts later, perhaps when no session is open. The published trace format has no field for it and does not change. |
+| **The price** | Whoever has only a trace at the level `metadata` cannot see how a job was protected. |

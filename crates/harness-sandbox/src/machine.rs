@@ -6,14 +6,17 @@
 
 use crate::{
     BoxFuture, Command, Ended, Gate, Limits, ProcessSandbox, Recorder, Sandbox, SandboxError, Tier,
-    credentials,
+    Watcher,
+    credentials::{self, Live},
     frame::{
         CONTROL, END, ERR, FAILED, FILES, GATE, GONE, INPUT, JOB, LONGEST, OUT, STARTED, head,
         pack, read_head,
     },
     gate::{Door, Task},
     grants::{self, Shown},
-    process::{Files, STANDARD_ENV, TRUSTED, check_secrets, memory, network_env, read, share},
+    process::{
+        self, Files, STANDARD_ENV, TRUSTED, check_secrets, memory, network_env, read, share,
+    },
     syscalls,
     way_out::PORT,
 };
@@ -229,7 +232,9 @@ impl MicroVm {
         }
         tar.reads = [&command.reads[..], &command.writes].concat();
         let courier = self.courier(self.copied).await;
-        let ended = courier.execute(tar, limit, nobody()).await?;
+        let ended = courier
+            .execute(tar, limit, nobody(), &process::nobody())
+            .await?;
         if ended.timed_out {
             return Err(Self::unavailable(
                 "there was no time left to copy its files",
@@ -279,7 +284,9 @@ impl MicroVm {
             step.reads.clone_from(&command.reads);
             step.writes.clone_from(&command.writes);
             let limit = deadline.saturating_duration_since(Instant::now());
-            let ended = courier.execute(step, limit, nobody()).await;
+            let ended = courier
+                .execute(step, limit, nobody(), &process::nobody())
+                .await;
             let reason = match ended {
                 Ok(ended) if ended.code == 0 => continue,
                 Ok(ended) => String::from_utf8_lossy(&ended.stderr).trim().to_owned(),
@@ -338,7 +345,7 @@ impl MicroVm {
     }
 
     /// Starts Firecracker with a machine that calls the sockets in `folder`.
-    async fn boot(&self, folder: &Path) -> Result<Child, String> {
+    async fn boot(&self, folder: &Path, memory_limit: u64) -> Result<Child, String> {
         let said = |error: io::Error| error.to_string();
         let open = |file: &MachineFile| self.open(file);
         // This reads the files completely, but only the first time.
@@ -347,7 +354,7 @@ impl MicroVm {
             open(&self.files.kernel)?,
             open(&self.files.system)?,
         );
-        let memory_size = self.outer.limits.memory >> 20;
+        let memory_size = memory_limit >> 20;
         let processors = std::thread::available_parallelism().map_or(1, |all| all.get().min(2));
         let config = json!({
             "boot-source": {
@@ -391,14 +398,9 @@ impl MicroVm {
         let files = Files::new(&options, &filter).map_err(said)?;
 
         let has_cgroups = self.outer.uses_cgroups().await;
-        let most = self.outer.limits.memory + OVERHEAD;
+        let most = memory_limit.saturating_add(OVERHEAD);
         let mut process = if has_cgroups {
-            let mut outer = ProcessSandbox::new(&self.outer.home);
-            outer.limits = Limits {
-                memory: most,
-                ..self.outer.limits
-            };
-            let mut process = outer.systemd();
+            let mut process = self.outer.systemd(most);
             process.arg("/usr/bin/prlimit");
             process
         } else {
@@ -430,8 +432,10 @@ impl MicroVm {
         command: Command,
         limit: Duration,
         record: Recorder,
+        watcher: &Watcher,
     ) -> Result<Ended, SandboxError> {
         let refused = |reason| SandboxError::Refused { reason };
+        let memory = self.outer.limits.memory_for(&command)?;
         let network = self.outer.network.only(&command.hosts).map_err(refused)?;
         // The time that it waits for others is not its own.
         let _place = self.room.acquire().await;
@@ -463,7 +467,10 @@ impl MicroVm {
         let own_gate = gate.as_ref().map(|(gate, _)| &**gate);
         let job = self.job(&command, &shown, own_gate, archive.len());
 
-        let mut machine = self.boot(folder.path()).await.map_err(Self::unavailable)?;
+        let mut machine = self
+            .boot(folder.path(), memory)
+            .await
+            .map_err(Self::unavailable)?;
         let mut log = Log::of(&mut machine);
         let start = deadline.min(Instant::now() + START_LIMIT);
         let called = tokio::select! {
@@ -479,7 +486,9 @@ impl MicroVm {
         // Only the machine's first program can call before the other one runs. After that, nobody.
         drop(control);
 
-        let mut heard = Heard::default();
+        let gate_values = own_gate.iter().flat_map(|gate| gate.values());
+        let values: Vec<_> = gate_values.map(<[u8]>::to_vec).collect();
+        let mut heard = Heard::new(watcher, &values);
         let talk = converse(
             stream,
             Orders {
@@ -494,6 +503,7 @@ impl MicroVm {
         let result = timeout_at(deadline, talk).await;
         // Whatever still runs in there is of no use any more.
         let _ = machine.kill().await;
+        heard.live.iter_mut().for_each(Live::finish);
         let mut ended = heard.ended;
         for text in [&mut ended.stdout, &mut ended.stderr] {
             for value in own_gate.iter().flat_map(|gate| gate.values()) {
@@ -523,7 +533,8 @@ impl Sandbox for MicroVm {
 
     fn check(&self) -> BoxFuture<'_, Result<(), SandboxError>> {
         Box::pin(async {
-            let ended = self.execute(Command::new("true"), START_LIMIT, nobody());
+            let nobody_follows = process::nobody();
+            let ended = self.execute(Command::new("true"), START_LIMIT, nobody(), &nobody_follows);
             match ended.await?.code {
                 0 => Ok(()),
                 code => Err(Self::unavailable(format!("a trial ended with {code}"))),
@@ -536,16 +547,17 @@ impl Sandbox for MicroVm {
         command.hosts.clone()
     }
 
-    fn run(
+    fn run_watched(
         &self,
         command: Command,
         record: Recorder,
+        watcher: Watcher,
     ) -> BoxFuture<'_, Result<Ended, SandboxError>> {
         let limit = command.timeout.unwrap_or(self.outer.limits.timeout);
         Box::pin(async move {
             Tier::MicroVm.admit(&command)?;
             check_secrets(&command)?;
-            self.execute(command, limit, record).await
+            self.execute(command, limit, record, &watcher).await
         })
     }
 }
@@ -564,9 +576,11 @@ impl Log {
         Self(tokio::spawn(async move {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let (mut more_out, mut more_err) = (false, false);
+            let nobody = process::nobody();
+            let (mut live_out, mut live_err) = (Live::new(&nobody, &[]), Live::new(&nobody, &[]));
             tokio::join!(
-                read(stdout, LOG, &mut out, &mut more_out),
-                read(stderr, LOG, &mut err, &mut more_err),
+                read(stdout, LOG, &mut out, &mut more_out, &mut live_out),
+                read(stderr, LOG, &mut err, &mut more_err, &mut live_err),
             );
             out.extend(err);
             out
@@ -597,10 +611,22 @@ struct Orders<'a> {
 }
 
 /// What came out of it so far.
-#[derive(Default)]
 struct Heard {
     started: bool,
     ended: Ended,
+    /// Follows the program's output and its errors.
+    live: [Live; 2],
+}
+
+impl Heard {
+    /// Nothing yet. `values` are kept from the watcher.
+    fn new(watcher: &Watcher, values: &[Vec<u8>]) -> Self {
+        Self {
+            started: false,
+            ended: Ended::default(),
+            live: [Live::new(watcher, values), Live::new(watcher, values)],
+        }
+    }
 }
 
 /// The changes that a program made.
@@ -676,10 +702,12 @@ async fn hear(
             (FAILED, _) => return Err(String::from_utf8_lossy(&part).into_owned()),
             (STARTED, false) => heard.started = true,
             (OUT | ERR, true) => {
-                let text = match kind {
-                    OUT => &mut heard.ended.stdout,
-                    _ => &mut heard.ended.stderr,
+                let [out, err] = &mut heard.live;
+                let (text, live) = match kind {
+                    OUT => (&mut heard.ended.stdout, out),
+                    _ => (&mut heard.ended.stderr, err),
                 };
+                live.write(&part);
                 let room = keep.saturating_sub(text.len()).min(part.len());
                 text.extend(&part[..room]);
                 heard.ended.truncated |= room < part.len();
@@ -742,7 +770,7 @@ mod tests {
             .iter()
             .flat_map(|(kind, content)| [&head(*kind, content.len())[..], content].concat())
             .collect();
-        let mut heard = Heard::default();
+        let mut heard = Heard::new(&process::nobody(), &[]);
         let back = hear(&sent[..], 10, 10, &mut heard).await;
         (back, heard)
     }
@@ -789,7 +817,7 @@ mod tests {
         assert_eq!(heard.ended.stdout, b"sixsixsixs");
         assert!(heard.ended.truncated);
         // The head alone already claims 4 GB.
-        let mut heard = Heard::default();
+        let mut heard = Heard::new(&process::nobody(), &[]);
         let claims = [STARTED, 0, 0, 0, 0, OUT, 255, 255, 255, 255];
         let back = hear(&claims[..], 10, 10, &mut heard).await;
         assert!(back.unwrap_err().contains("too long"));
@@ -831,7 +859,7 @@ mod tests {
             // It stays connected but reads no more.
             std::future::pending::<()>().await;
         };
-        let mut heard = Heard::default();
+        let mut heard = Heard::new(&process::nobody(), &[]);
         let talk = timeout(Duration::from_secs(10), converse(ours, orders, &mut heard));
         let back = tokio::select! {
             back = talk => back,

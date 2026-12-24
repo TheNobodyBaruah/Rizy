@@ -243,8 +243,11 @@ fn lock(file: &File, path: &Path) -> Result<(), StoreError> {
     Err(StoreError::InUse { path: path.into() })
 }
 
-/// Only the owner can look inside.
-pub(crate) fn create_folder(folder: &Path) -> io::Result<()> {
+/// Creates a folder, and those above it, into which only the owner can look.
+///
+/// # Errors
+/// Fails if that is impossible. A folder that exists stays as it is.
+pub fn create_folder(folder: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

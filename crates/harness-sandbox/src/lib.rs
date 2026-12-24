@@ -49,6 +49,7 @@ pub use network::{Network, Outside};
 pub use process::{Limits, ProcessSandbox};
 pub use sandbox::{
     AuditLog, BoxFuture, FenceError, Folder, Outbound, Recorder, Sandbox, SandboxError, Tier,
+    Watcher,
 };
 pub use trust::{Item, Kind, Project, TrustError, TrustStore, Trusted};
 #[cfg(target_os = "linux")]

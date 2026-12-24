@@ -75,3 +75,35 @@ fn make_writable(path: &std::path::Path) {
     permissions.set_readonly(false);
     fs::set_permissions(path, permissions).unwrap();
 }
+
+#[test]
+fn a_copy_is_checked_after_it_was_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ContentStore::open(&dir.path().join("store")).unwrap();
+    let hash = store.put(b"content").unwrap();
+    let copy = dir.path().join("copy");
+    store.copy_to(hash, &copy).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), b"content");
+    // It is the caller's own, so changing it must not be a surprise for others.
+    std::fs::write(&copy, "changed").unwrap();
+    assert_eq!(store.get(hash).unwrap(), b"content");
+
+    let path = store.file(hash).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "damaged").unwrap();
+    let again = dir.path().join("again");
+    let error = store.copy_to(hash, &again).unwrap_err();
+    assert!(matches!(error, StoreError::Corrupt { .. }), "{error}");
+    assert!(!again.exists(), "nobody must use a damaged copy");
+}
+
+#[test]
+fn what_is_too_large_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ContentStore::open(dir.path()).unwrap();
+    let hash = store.put_from(&b"12345"[..], 5).unwrap();
+    assert_eq!(store.get(hash).unwrap(), b"12345");
+    let error = store.put_from(&b"123456"[..], 5).unwrap_err();
+    assert!(matches!(error, StoreError::TooLarge { most: 5 }), "{error}");
+    assert_eq!(store.list().unwrap().len(), 1);
+}

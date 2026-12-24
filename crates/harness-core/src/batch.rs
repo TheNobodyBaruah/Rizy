@@ -10,6 +10,7 @@ use crate::{
 use harness_ai::{Content, ToolSpec};
 use harness_ext::{Progress, ReachFiles, RunCommand, Tool, ToolContext, ToolFault, ToolOutput};
 use harness_trace::{ContentHash, ToolEnd, Tracer};
+use harness_types::DataClass;
 use jsonschema::Validator;
 use serde_json::Value;
 use std::{
@@ -198,7 +199,14 @@ impl Toolbox {
                 tracer.tool_started(job.index, &call.name);
                 let (call_id, name) = (call.id.clone(), call.name.clone());
                 out.emit(EventKind::ToolStarted { call_id, name }).await;
-                running.start(job, call, cancel, &guard, progress.clone());
+                running.start(
+                    job,
+                    call,
+                    asked.data_class,
+                    cancel,
+                    &guard,
+                    progress.clone(),
+                );
                 jobs[position].guard = Some(guard);
             }
             if running.tasks.is_empty() {
@@ -347,6 +355,7 @@ impl Running {
         &mut self,
         job: &Job,
         call: &Call,
+        class: Option<DataClass>,
         cancel: &CancellationToken,
         guard: &Arc<Guard>,
         progress: mpsc::Sender<Progress>,
@@ -354,7 +363,8 @@ impl Running {
         let runner = Arc::clone(guard) as Arc<dyn RunCommand>;
         let files = Arc::clone(guard) as Arc<dyn ReachFiles>;
         let cancel = cancel.child_token();
-        let context = ToolContext::new(call.id.clone(), cancel, progress, runner, files);
+        let context = ToolContext::new(call.id.clone(), cancel, progress, runner, files)
+            .with_data_class(class);
         let (tool, arguments) = (Arc::clone(&job.tool), call.arguments.clone());
         let task = self
             .tasks

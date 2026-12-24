@@ -499,7 +499,12 @@ impl Agent {
                 reason: "the answer names no model".into(),
             });
         };
-        let asked = Asked { model, step };
+        let data_class = self.config.data_class;
+        let asked = Asked {
+            model,
+            step,
+            data_class,
+        };
         let records = (&self.handle, &self.config.tracer);
         let batch = self
             .tools

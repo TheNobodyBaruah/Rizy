@@ -22,11 +22,11 @@ mod trace_index;
 pub use audit::AuditState;
 pub use candidate::{Candidate, CandidateLease, Novelty, Reference, StructureKey, check_novelty};
 pub use content::ContentStore;
-pub use database::{AuditEntry, Database, Job, JobLease};
+pub use database::{AuditEntry, Database, Job, JobLease, JobView};
 pub use error::StoreError;
 /// Shared types, for the crates above.
 pub use harness_types::{ContentHash, DataClass, Id, secrets};
 pub use manifest::{Manifest, Origin, Record};
-pub use session::{Entry, Session};
+pub use session::{Entry, Session, create_folder};
 pub use table::{TableWriter, query};
 pub use trace_index::{StepFilter, StepRow, VerdictRow};

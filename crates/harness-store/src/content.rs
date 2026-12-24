@@ -2,7 +2,7 @@ use crate::{StoreError, error::io_error, session::create_folder};
 use harness_types::ContentHash;
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -52,6 +52,42 @@ impl ContentStore {
             self.keep(copy, hash)?;
         }
         Ok(hash)
+    }
+
+    /// Stores what `source` gives, unless that is more than `most` bytes. Nothing is held in memory.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::TooLarge`], or [`StoreError::Io`] if it cannot be copied.
+    pub fn put_from(&self, source: impl Read, most: u64) -> Result<ContentHash, StoreError> {
+        let mut copy = self.temporary()?;
+        let copied = io::copy(&mut source.take(most.saturating_add(1)), &mut copy);
+        if copied.map_err(|error| io_error(&self.root, error))? > most {
+            return Err(StoreError::TooLarge { most });
+        }
+        let hash = hash(copy.path())?;
+        if self.file(hash).is_err() {
+            self.keep(copy, hash)?;
+        }
+        Ok(hash)
+    }
+
+    /// Makes a copy at `path`, where nothing may be yet, for someone who must not see the store. The
+    /// copy itself is checked, so nothing can change in between.
+    ///
+    /// # Errors
+    /// As [`Self::get`]. There is no copy then.
+    pub fn copy_to(&self, wanted: ContentHash, path: &Path) -> Result<(), StoreError> {
+        let own = self.path(wanted);
+        let mut source = File::open(&own).map_err(|error| missing(&own, wanted, error))?;
+        let fail = |error| io_error(path, error);
+        let mut copy = File::create_new(path).map_err(fail)?;
+        let copied = io::copy(&mut source, &mut copy).map_err(fail);
+        let actual = copied.and_then(|_| hash(path));
+        if matches!(actual, Ok(actual) if actual == wanted) {
+            return Ok(());
+        }
+        let _ = fs::remove_file(path);
+        actual.and(Err(StoreError::Corrupt { path: own }))
     }
 
     /// Reads content back.

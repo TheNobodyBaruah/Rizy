@@ -340,3 +340,49 @@ fn a_database_from_an_older_version_is_brought_up_to_date() {
         assert!(db.indexed_files().unwrap().is_empty());
     }
 }
+
+#[test]
+fn a_job_can_be_looked_up_and_cancelled() {
+    let (_dir, path) = scratch();
+    let db = Database::open(&path).unwrap();
+    let id = db.add_job("fold", &json!({ "n": 1 })).unwrap();
+    let new = db.job(id).unwrap().unwrap();
+    assert_eq!((new.input, new.attempt), (json!({ "n": 1 }), 0));
+    assert!(!new.is_cancelled && !new.is_held && new.result.is_none());
+
+    let job = db.claim_job("fold", LONG).unwrap().unwrap();
+    db.checkpoint_job(&job.lease, &json!("half")).unwrap();
+    db.cancel_job(id).unwrap();
+    let held = db.job(id).unwrap().unwrap();
+    assert!(
+        held.is_cancelled && held.is_held,
+        "whoever holds it stops it"
+    );
+    assert_eq!(held.checkpoint, Some(json!("half")));
+
+    db.finish_job(&job.lease, &json!("stopped")).unwrap();
+    let done = db.job(id).unwrap().unwrap();
+    assert_eq!((done.result, done.is_held), (Some(json!("stopped")), false));
+    assert!(db.job(harness_store::Id::generate()).unwrap().is_none());
+}
+
+/// Otherwise something could still be running that nobody stops.
+#[test]
+fn a_cancelled_job_that_nobody_holds_is_still_handed_out() {
+    let (_dir, path) = scratch();
+    let db = Database::open(&path).unwrap();
+    let id = db.add_job("fold", &json!(null)).unwrap();
+    db.cancel_job(id).unwrap();
+    assert_eq!(db.claim_job("fold", LONG).unwrap().unwrap().id, id);
+}
+
+#[test]
+fn a_finished_job_cannot_be_cancelled_any_more() {
+    let (_dir, path) = scratch();
+    let db = Database::open(&path).unwrap();
+    let id = db.add_job("fold", &json!(null)).unwrap();
+    let job = db.claim_job("fold", LONG).unwrap().unwrap();
+    db.finish_job(&job.lease, &json!("done")).unwrap();
+    db.cancel_job(id).unwrap();
+    assert!(!db.job(id).unwrap().unwrap().is_cancelled);
+}

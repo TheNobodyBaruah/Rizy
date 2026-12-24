@@ -1,0 +1,648 @@
+//! Keeping track of jobs, also across restarts (FR-7.2).
+
+use crate::{Backend, BackendError, Finished, JobSpec, Launch, LaunchId, Look, State};
+use harness_sandbox::AuditLog;
+use harness_store::{
+    ContentHash, ContentStore, DataClass, Database, Id, JobLease, StoreError, create_folder,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    task::{self, JoinSet},
+    time::{Instant, sleep, timeout},
+};
+
+/// How often to look for new jobs, and whether one was cancelled.
+const NOTICE: Duration = Duration::from_millis(500);
+
+/// Bytes that one call returns of a log.
+const PART: u64 = 1 << 20;
+
+/// How often our own code may crash with a job before the job is given up.
+const CRASHES: u32 = 3;
+
+/// Who acts, for the audit log.
+const ACTOR: &str = "jobs";
+
+/// How jobs are run.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The backend for new jobs. Jobs that were submitted before stay where they are.
+    pub backend: String,
+    /// How long a job stays claimed if this process dies. It is renewed long before that.
+    pub lease: Duration,
+    /// Jobs at the same time, for each backend.
+    pub at_once: usize,
+}
+
+/// Why a job was not accepted.
+#[derive(Debug, thiserror::Error)]
+pub enum SubmitError {
+    /// It can never run as described.
+    #[error("the job was refused: {0}")]
+    Refused(String),
+    /// Its data may not leave this computer.
+    #[error(
+        "the job was refused: its data is proprietary, and {backend} is not on this computer. The \
+         data class decides that, not the job"
+    )]
+    Protected {
+        /// Where it would have run.
+        backend: String,
+    },
+    /// An input is missing or damaged, or the job could not be written down.
+    #[error("the job was not stored: {0}")]
+    Store(#[from] StoreError),
+}
+
+/// How a job ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Ending {
+    /// Its program ended with code 0, and all outputs are there.
+    Succeeded,
+    /// Something went wrong.
+    Failed {
+        /// What.
+        reason: String,
+    },
+    /// The program was stopped at its time limit.
+    TimedOut,
+    /// Someone cancelled it.
+    Cancelled,
+    /// It was not done in time, waiting included.
+    Expired,
+}
+
+/// All that is left of a job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobEnd {
+    /// How it ended.
+    pub ending: Ending,
+    /// Its outputs by name. There are none unless it succeeded.
+    pub outputs: BTreeMap<String, ContentHash>,
+    /// What its program wrote, if it wrote anything.
+    pub log: Option<ContentHash>,
+    /// Why the log is missing or not complete, if it could not be written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_lost: Option<String>,
+    /// How often it was started.
+    pub launches: u32,
+    /// Which backend ran it.
+    pub backend: String,
+    /// Where and how protected it ran.
+    pub place: Value,
+}
+
+/// How far a job is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobState {
+    /// It has not been started.
+    Waiting,
+    /// It was started, and nobody has seen its end yet.
+    Running {
+        /// How often it was started.
+        launches: u32,
+    },
+    /// It is over.
+    Ended(JobEnd),
+}
+
+/// What is known about a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobStatus {
+    /// What was submitted.
+    pub spec: JobSpec,
+    /// How far it is.
+    pub state: JobState,
+}
+
+/// What the database keeps of a job from the start.
+#[derive(Serialize, Deserialize)]
+struct Submitted {
+    spec: JobSpec,
+    /// Milliseconds since 1970.
+    at_ms: u64,
+}
+
+/// What it keeps of its progress.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Progress {
+    /// The latest start, written down before it happens. 0 means none.
+    launch: u32,
+    /// How long the log was before that.
+    log_start: u64,
+    /// Why the log is not kept any more.
+    log_lost: Option<String>,
+    /// Set once the job is over. After that only cleaning up is left.
+    end: Option<JobEnd>,
+}
+
+/// All jobs. Several processes can use the same database: each job belongs to one at a time.
+pub struct Jobs {
+    database: Arc<Database>,
+    content: ContentStore,
+    audit: Arc<dyn AuditLog>,
+    logs: PathBuf,
+    settings: Settings,
+    backends: Vec<Arc<dyn Backend>>,
+}
+
+impl Jobs {
+    /// Keeps logs of running jobs in the folder `logs`, creating it if necessary.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Io`] if that is impossible.
+    pub fn new(
+        database: Arc<Database>,
+        content: ContentStore,
+        audit: Arc<dyn AuditLog>,
+        logs: &Path,
+        settings: Settings,
+    ) -> Result<Self, StoreError> {
+        create_folder(logs).map_err(|source| at(logs, source))?;
+        Ok(Self {
+            database,
+            content,
+            audit,
+            logs: logs.into(),
+            settings,
+            backends: Vec::new(),
+        })
+    }
+
+    /// Adds a place where jobs can run.
+    #[must_use]
+    pub fn with_backend(mut self, backend: Arc<dyn Backend>) -> Self {
+        self.backends.push(backend);
+        self
+    }
+
+    /// Checks a job and writes it down. [`Self::work`] runs it, in this process or another.
+    ///
+    /// # Errors
+    /// Returns [`SubmitError`] if it cannot run where the settings say. It never runs elsewhere
+    /// instead.
+    pub async fn submit(&self, spec: JobSpec) -> Result<Id, SubmitError> {
+        let name = &self.settings.backend;
+        let backend = self.backends.iter().find(|one| one.name() == name);
+        let backend = backend
+            .ok_or_else(|| SubmitError::Refused(format!("there is no backend called {name}")))?;
+        spec.check().map_err(SubmitError::Refused)?;
+        if backend.is_remote() && spec.data_class >= Some(DataClass::Proprietary) {
+            let backend = name.clone();
+            return Err(SubmitError::Protected { backend });
+        }
+        backend.accept(&spec).map_err(SubmitError::Refused)?;
+        let (content, inputs) = (self.content.clone(), spec.inputs.clone());
+        blocking(move || {
+            let mut hashes = inputs.values();
+            hashes.try_for_each(|hash| content.file(*hash).map(drop))
+        })
+        .await?;
+        let submitted = serde_json::to_value(Submitted { spec, at_ms: now() });
+        let submitted = submitted.map_err(StoreError::from)?;
+        Ok(self.database.add_job(&kind(&**backend), &submitted)?)
+    }
+
+    /// How a job is doing.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if there is no such job or it cannot be read.
+    pub fn status(&self, id: Id) -> Result<JobStatus, StoreError> {
+        let job = self.database.job(id)?.ok_or(StoreError::UnknownJob(id))?;
+        let submitted: Submitted = serde_json::from_value(job.input)?;
+        let state = match (job.result, job.checkpoint) {
+            (Some(end), _) => JobState::Ended(serde_json::from_value(end)?),
+            (None, Some(progress)) => match serde_json::from_value(progress)? {
+                Progress { launch: 0, .. } => JobState::Waiting,
+                Progress { launch, .. } => JobState::Running { launches: launch },
+            },
+            (None, None) => JobState::Waiting,
+        };
+        Ok(JobStatus {
+            spec: submitted.spec,
+            state,
+        })
+    }
+
+    /// What the program wrote after the first `from` bytes, at most 1 MB at a time. If the job had
+    /// to be started again, the log goes on after what the earlier start wrote.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Io`] if the log cannot be read.
+    pub fn log(&self, id: Id, from: u64) -> Result<Vec<u8>, StoreError> {
+        let path = self.log_file(id);
+        let read = || -> io::Result<Vec<u8>> {
+            let mut file = fs::File::open(&path)?;
+            file.seek(SeekFrom::Start(from))?;
+            let mut part = Vec::new();
+            file.take(PART).read_to_end(&mut part)?;
+            Ok(part)
+        };
+        match read() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            read => read.map_err(|error| at(&path, error)),
+        }
+    }
+
+    /// Asks for a job to be stopped. That happens as soon as whoever works on it notices.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if that could not be written down.
+    pub fn cancel(&self, id: Id) -> Result<(), StoreError> {
+        self.database.cancel_job(id)
+    }
+
+    /// Runs jobs, also those that an earlier process left unfinished. It ends only if
+    /// something cannot be stored, such as on a full disk. Dropping the future stops the work; the jobs can be continued later.
+    ///
+    /// # Errors
+    /// Returns the [`StoreError`] that made it impossible to go on.
+    pub async fn work(self: Arc<Self>) -> Result<(), StoreError> {
+        let mut running = JoinSet::new();
+        let mut places = HashMap::new();
+        let mut crashes = HashMap::<Id, u32>::new();
+        loop {
+            for backend in &self.backends {
+                while places
+                    .values()
+                    .filter(|(name, _)| name == backend.name())
+                    .count()
+                    < self.settings.at_once
+                {
+                    let job = self
+                        .database
+                        .claim_job(&kind(&**backend), self.settings.lease)?;
+                    let Some(job) = job else { break };
+                    // It guards the claim from here on, even if the task never begins.
+                    let held = Held {
+                        jobs: Arc::clone(&self),
+                        backend: Arc::clone(backend),
+                        id: job.id,
+                        lease: job.lease,
+                        renewed: Instant::now(),
+                        progress: Progress::default(),
+                        place: Value::Null,
+                    };
+                    let has_crashed = crashes.get(&job.id).is_some_and(|times| *times >= CRASHES);
+                    let task = if has_crashed {
+                        running.spawn(held.give_up(job.checkpoint))
+                    } else {
+                        running.spawn(held.supervise(job.input, job.checkpoint))
+                    };
+                    places.insert(task.id(), (backend.name().to_owned(), job.id));
+                }
+            }
+            let Ok(Some(ended)) = timeout(NOTICE, async {
+                let ended = running.join_next_with_id().await;
+                if ended.is_none() {
+                    std::future::pending::<()>().await;
+                }
+                ended
+            })
+            .await
+            else {
+                continue;
+            };
+            match ended {
+                Ok((task, result)) => {
+                    places.remove(&task);
+                    match result {
+                        // Another process has it now.
+                        Ok(()) | Err(StoreError::LeaseLost) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                // It crashed. The others go on, and it is tried again when its claim runs out.
+                Err(error) => {
+                    if let Some((_, job)) = places.remove(&error.id()) {
+                        *crashes.entry(job).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn log_file(&self, id: Id) -> PathBuf {
+        self.logs.join(format!("{id}.log"))
+    }
+
+    fn log_length(&self, id: Id) -> Result<u64, StoreError> {
+        let path = self.log_file(id);
+        match fs::metadata(&path) {
+            Ok(file) => Ok(file.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(at(&path, error)),
+        }
+    }
+
+    fn append(&self, id: Id, part: &[u8]) -> Result<(), StoreError> {
+        if part.is_empty() {
+            return Ok(());
+        }
+        let path = self.log_file(id);
+        let file = OpenOptions::new().create(true).append(true).open(&path);
+        let written = file.and_then(|mut file| file.write_all(part));
+        written.map_err(|error| at(&path, error))
+    }
+}
+
+/// A job that this process has claimed. Dropping it hands the job back.
+struct Held {
+    jobs: Arc<Jobs>,
+    backend: Arc<dyn Backend>,
+    id: Id,
+    lease: JobLease,
+    renewed: Instant,
+    progress: Progress,
+    place: Value,
+}
+
+impl Held {
+    /// Ends a job that our own code cannot deal with.
+    async fn give_up(mut self, checkpoint: Option<Value>) -> Result<(), StoreError> {
+        let progress = checkpoint.and_then(|state| serde_json::from_value(state).ok());
+        self.progress = progress.unwrap_or_default();
+        let reason = "Rizy itself crashed several times while working on it".into();
+        self.end(Ending::Failed { reason }, BTreeMap::new()).await
+    }
+
+    /// Takes the job to its end.
+    async fn supervise(
+        mut self,
+        input: Value,
+        checkpoint: Option<Value>,
+    ) -> Result<(), StoreError> {
+        let (jobs, backend) = (Arc::clone(&self.jobs), Arc::clone(&self.backend));
+        let submitted = serde_json::from_value::<Submitted>(input);
+        let progress = checkpoint.map(serde_json::from_value).transpose();
+        let (submitted, progress) = match (submitted, progress) {
+            (Ok(submitted), Ok(progress)) => (submitted, progress.unwrap_or_default()),
+            (Err(error), _) | (_, Err(error)) => {
+                let reason = format!("what was stored of it cannot be read: {error}");
+                return self.end(Ending::Failed { reason }, BTreeMap::new()).await;
+            }
+        };
+        self.progress = progress;
+        if self.progress.end.is_some() {
+            return self.conclude().await;
+        }
+        let spec = Arc::new(submitted.spec);
+        self.place = backend.place(&spec);
+        let limit = u64::try_from(spec.expires_after.as_millis()).unwrap_or(u64::MAX);
+        let expires_ms = submitted.at_ms.saturating_add(limit);
+        let nothing = BTreeMap::new;
+        let mut next_look = Instant::now();
+        loop {
+            self.renew()?;
+            let is_cancelled = jobs
+                .database
+                .job(self.id)?
+                .is_none_or(|job| job.is_cancelled);
+            if is_cancelled {
+                return self.end(Ending::Cancelled, nothing()).await;
+            }
+            if now() >= expires_ms {
+                return self.end(Ending::Expired, nothing()).await;
+            }
+            if Instant::now() >= next_look {
+                next_look = Instant::now() + backend.poll_every();
+                let look = match self.launch_id() {
+                    Some(id) => {
+                        let from = self.log_length();
+                        let from = from.saturating_sub(self.progress.log_start);
+                        self.keeping(backend.look(id, from)).await?
+                    }
+                    None => Ok(Look {
+                        log: Vec::new(),
+                        state: State::Missing,
+                    }),
+                };
+                match look {
+                    Err(BackendError::Later(_)) => {}
+                    Err(BackendError::Refused(reason)) => {
+                        return self.end(Ending::Failed { reason }, nothing()).await;
+                    }
+                    Ok(Look { log, state }) => {
+                        self.keep_log(&log);
+                        match state {
+                            State::Missing => {
+                                if let Err(reason) = self.launch(&spec).await? {
+                                    return self.end(Ending::Failed { reason }, nothing()).await;
+                                }
+                            }
+                            State::Running => {}
+                            // There can be more of the log.
+                            State::Ended(_)
+                                if !log.is_empty() && self.progress.log_lost.is_none() =>
+                            {
+                                next_look = Instant::now();
+                                continue;
+                            }
+                            State::Ended(Finished::Succeeded { outputs }) => {
+                                return self.end(Ending::Succeeded, outputs).await;
+                            }
+                            State::Ended(Finished::Failed { reason }) => {
+                                return self.end(Ending::Failed { reason }, nothing()).await;
+                            }
+                            State::Ended(Finished::TimedOut) => {
+                                return self.end(Ending::TimedOut, nothing()).await;
+                            }
+                        }
+                    }
+                }
+            }
+            let rest = next_look.saturating_duration_since(Instant::now());
+            sleep(rest.min(NOTICE).min(jobs.settings.lease / 4)).await;
+        }
+    }
+
+    /// How much of the log there is. Losing the log must not cost the job, nor stop the others.
+    fn log_length(&mut self) -> u64 {
+        let length = self.jobs.log_length(self.id);
+        self.kept(length)
+    }
+
+    fn keep_log(&mut self, part: &[u8]) {
+        if self.progress.log_lost.is_none() {
+            let written = self.jobs.append(self.id, part);
+            self.kept(written);
+        }
+    }
+
+    /// Notes why something about the log did not work.
+    fn kept<T: Default>(&mut self, result: Result<T, StoreError>) -> T {
+        result.unwrap_or_else(|error| {
+            self.progress.log_lost.get_or_insert(error.to_string());
+            T::default()
+        })
+    }
+
+    fn launch_id(&self) -> Option<LaunchId> {
+        let (job, number) = (self.id, self.progress.launch);
+        (number > 0).then_some(LaunchId { job, number })
+    }
+
+    /// Keeps the claim alive. Fails if someone else has the job.
+    fn renew(&mut self) -> Result<(), StoreError> {
+        let time = self.jobs.settings.lease;
+        if self.renewed.elapsed() >= time / 4 {
+            self.jobs.database.renew_job(&self.lease, time)?;
+            self.renewed = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Keeps the claim alive while something takes its time.
+    async fn keeping<T>(&mut self, work: impl Future<Output = T>) -> Result<T, StoreError> {
+        let mut work = std::pin::pin!(work);
+        loop {
+            match timeout(self.jobs.settings.lease / 4, &mut work).await {
+                Ok(done) => return Ok(done),
+                Err(_) => self.renew()?,
+            }
+        }
+    }
+
+    fn save(&self) -> Result<(), StoreError> {
+        let progress = serde_json::to_value(&self.progress)?;
+        self.jobs.database.checkpoint_job(&self.lease, &progress)
+    }
+
+    fn write(&self, action: &str, more: Value) -> Result<(), String> {
+        let mut detail = self.place.clone();
+        if !detail.is_object() {
+            detail = json!({});
+        }
+        if let (Some(detail), Value::Object(more)) = (detail.as_object_mut(), more) {
+            detail.insert("job".into(), json!(self.id.to_string()));
+            detail.insert("backend".into(), json!(self.backend.name()));
+            detail.insert("launch".into(), json!(self.progress.launch));
+            detail.extend(more);
+        }
+        let written = self.jobs.audit.write(ACTOR, action, &detail);
+        written.map_err(|error| format!("the audit log cannot be written: {error}"))
+    }
+
+    /// Starts the job. The start is written down first, so a crash at any point leaves a name under
+    /// which the backend can be asked. Writing it down also proves that the job is still ours.
+    async fn launch(&mut self, spec: &Arc<JobSpec>) -> Result<Result<(), String>, StoreError> {
+        self.progress.log_start = self.log_length();
+        self.progress.launch += 1;
+        self.save()?;
+        // The program only: arguments can hold what the user pasted.
+        if let Err(error) = self.write("job_started", json!({ "program": spec.program })) {
+            return Ok(Err(format!("it was not started: {error}")));
+        }
+        let (job, number) = (self.id, self.progress.launch);
+        let launch = Launch {
+            id: LaunchId { job, number },
+            spec: Arc::clone(spec),
+        };
+        let backend = Arc::clone(&self.backend);
+        Ok(match self.keeping(backend.launch(launch)).await? {
+            // If it did not start, the next look finds nothing, and it is started again.
+            Ok(()) | Err(BackendError::Later(_)) => Ok(()),
+            Err(BackendError::Refused(reason)) => Err(reason),
+        })
+    }
+
+    /// Writes down how the job ended, and then cleans up.
+    async fn end(
+        mut self,
+        ending: Ending,
+        outputs: BTreeMap<String, ContentHash>,
+    ) -> Result<(), StoreError> {
+        let log = if self.log_length() > 0 {
+            let (content, path) = (self.jobs.content.clone(), self.jobs.log_file(self.id));
+            let store = blocking(move || content.put_file(&path));
+            let stored = self.keeping(store).await?;
+            self.kept(stored.map(Some))
+        } else {
+            None
+        };
+        let mut end = JobEnd {
+            ending,
+            outputs,
+            log,
+            log_lost: self.progress.log_lost.clone(),
+            launches: self.progress.launch,
+            backend: self.backend.name().into(),
+            place: self.place.clone(),
+        };
+        // The reason can quote the program, so only the kind is noted.
+        let ending = serde_json::to_value(&end.ending)?;
+        if let Err(reason) = self.write("job_finished", json!({ "ending": ending["kind"] })) {
+            end.outputs.clear();
+            end.ending = Ending::Failed { reason };
+        }
+        self.progress.end = Some(end);
+        self.save()?;
+        self.conclude().await
+    }
+
+    /// Cleans up and closes the job. This can be repeated.
+    async fn conclude(mut self) -> Result<(), StoreError> {
+        let backend = Arc::clone(&self.backend);
+        if let Some(id) = self.launch_id() {
+            while let Err(BackendError::Later(_)) = self.keeping(backend.clear(id)).await? {
+                // It may still run, so the job stays open until this works.
+                self.keeping(sleep(backend.poll_every())).await?;
+            }
+        }
+        let end = serde_json::to_value(&self.progress.end)?;
+        self.jobs.database.finish_job(&self.lease, &end)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(id) = self.launch_id() {
+            self.backend.let_go(id);
+        }
+        // After a crash the claim runs out by itself. Otherwise the job would be back at once, and
+        // crash again without a pause.
+        if std::thread::panicking() {
+            return;
+        }
+        // Does nothing if the job is over or someone else's.
+        let _ = self.jobs.database.renew_job(&self.lease, Duration::ZERO);
+    }
+}
+
+/// What the database calls the jobs of a backend. Those of a backend that is not set up wait.
+fn kind(backend: &dyn Backend) -> String {
+    format!("job:{}", backend.name())
+}
+
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    u64::try_from(since.unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn at(path: &Path, source: io::Error) -> StoreError {
+    let path = path.into();
+    StoreError::Io { path, source }
+}
+
+/// Does something slow with files, on a thread of its own.
+pub async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    let done = task::spawn_blocking(work).await;
+    done.unwrap_or_else(|error| {
+        Err(at(
+            Path::new("a background thread"),
+            io::Error::other(error),
+        ))
+    })
+}

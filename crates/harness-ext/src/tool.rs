@@ -1,5 +1,5 @@
 use crate::{Command, Ended, NoAccess, NotRun, ReachFiles, RunCommand};
-use harness_types::ContentHash;
+use harness_types::{ContentHash, DataClass};
 use serde_json::Value;
 use std::{fmt, fs::File, pin::Pin, sync::Arc};
 use tokio::sync::mpsc;
@@ -140,6 +140,7 @@ pub struct ToolContext {
     progress: mpsc::Sender<Progress>,
     runner: Arc<dyn RunCommand>,
     files: Arc<dyn ReachFiles>,
+    data_class: Option<DataClass>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -166,7 +167,20 @@ impl ToolContext {
             progress,
             runner,
             files,
+            data_class: None,
         }
+    }
+
+    /// Says how sensitive the session is.
+    #[must_use]
+    pub fn with_data_class(self, data_class: Option<DataClass>) -> Self {
+        Self { data_class, ..self }
+    }
+
+    /// How sensitive the session is, if that was set. A tool that passes data on has to keep to it.
+    #[must_use]
+    pub fn data_class(&self) -> Option<DataClass> {
+        self.data_class
     }
 
     /// The provider's identifier for the call. It can repeat, also within one answer.

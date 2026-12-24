@@ -64,6 +64,7 @@ jobs:
           cargo test --workspace --locked --offline
           cargo test -p harness-sandbox --test machine --locked --offline -- \
             --include-ignored --test-threads=4 --skip a_machine_can_reach_the_real_internet
+          cargo test -p harness-core --test jobs --locked --offline -- --include-ignored
           EOF
           sudo unshare --net sh -c \
             "ip link set lo up && exec sudo -u '$USER' env 'PATH=$PATH' 'HOME=$HOME' sh '$RUNNER_TEMP/test.sh'"
