@@ -18,6 +18,12 @@ const LONGEST_WAIT: u64 = 600;
 /// How often to look while it waits.
 const LOOK: Duration = Duration::from_millis(200);
 
+/// The most chunks that a model can ask for. It has to read the names of all their outputs.
+const MOST_CHUNKS: u32 = 200;
+
+/// The longest that the work of one job may take in all, if a model asks for it.
+const LONGEST_WORK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 /// Characters shown of the end of a log.
 const TAIL: usize = 2000;
 
@@ -62,6 +68,7 @@ struct Request {
     memory_mb: u64,
     minutes: u64,
     gpu: Option<String>,
+    chunks: Option<u32>,
     why: String,
 }
 
@@ -98,6 +105,13 @@ impl JobTool {
         }
         spec.args = asked.args;
         spec.outputs = asked.outputs;
+        spec.chunks = asked.chunks;
+        // Waiting and interruptions take time too.
+        let work = spec.needs.time.saturating_mul(asked.chunks.unwrap_or(1));
+        if work > LONGEST_WORK {
+            return Err("one job can take at most 30 days, counting all chunks".into());
+        }
+        spec.expires_after = spec.expires_after.max(work.saturating_mul(2));
         spec.untrusted = true;
         spec.data_class = class;
         spec.about = json!({ "parents": parents, "why": asked.why });
@@ -127,21 +141,32 @@ impl JobTool {
     async fn status(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, String> {
         let wait = arguments["wait_seconds"].as_u64().unwrap_or(0);
         let until = Instant::now() + Duration::from_secs(wait.min(LONGEST_WAIT));
-        let (id, state) = loop {
+        let (id, chunks, state) = loop {
             let (id, job) = self.find(&arguments, context.data_class())?;
             if matches!(job.state, JobState::Ended(_)) || Instant::now() >= until {
-                break (id, job.state);
+                break (id, job.spec.chunks, job.state);
             }
             tokio::select! {
-                () = context.cancelled() => break (id, job.state),
+                () = context.cancelled() => break (id, job.spec.chunks, job.state),
                 () = sleep(LOOK) => {}
             }
         };
         let state = match state {
             JobState::Waiting => "is waiting to be started".into(),
-            JobState::Running { launches: 1 } => "is running".into(),
-            JobState::Running { launches } => format!("is running, after {launches} starts"),
-            JobState::Ended(end) => format!("{}; it ran here: {}", described(&end), end.place),
+            JobState::Running {
+                launches,
+                finished_chunks,
+            } => {
+                let finished = finished(finished_chunks, chunks);
+                match launches.saturating_sub(finished_chunks) {
+                    0 | 1 => format!("is running{finished}"),
+                    // Those of chunks that are finished do not matter any more.
+                    _ => format!("is running{finished}, after {launches} starts"),
+                }
+            }
+            JobState::Ended(end) => {
+                format!("{}; it ran here: {}", described(&end, chunks), end.place)
+            }
         };
         let log = self.tail(id)?;
         let log = match log.as_str() {
@@ -176,8 +201,9 @@ impl JobTool {
         let JobState::Ended(end) = job.state else {
             return Err(format!("job {id} has not ended yet"));
         };
-        if end.ending != Ending::Succeeded {
-            return Err(format!("job {id} {}", described(&end)));
+        let described = described(&end, job.spec.chunks);
+        if end.ending != Ending::Succeeded && end.outputs.is_empty() {
+            return Err(format!("job {id} {described}"));
         }
         let about: About = serde_json::from_value(job.spec.about.clone())
             .map_err(|_| format!("job {id} was not submitted by a model"))?;
@@ -187,8 +213,7 @@ impl JobTool {
         }
         let names: Vec<_> = end.outputs.keys().map(String::as_str).collect();
         let text = format!(
-            "Job {id} {}. It ran here: {}. Its outputs, in this order: {}.",
-            described(&end),
+            "Job {id} {described}. It ran here: {}. Its outputs, in this order: {}.",
             end.place,
             names.join(", ")
         );
@@ -216,7 +241,13 @@ impl JobTool {
     }
 }
 
-fn described(end: &JobEnd) -> String {
+/// How many chunks are finished, if the job has any.
+fn finished(finished: u32, chunks: Option<u32>) -> String {
+    let text = |chunks| format!(", with {finished} of {chunks} chunks finished");
+    chunks.map(text).unwrap_or_default()
+}
+
+fn described(end: &JobEnd, chunks: Option<u32>) -> String {
     let ending = match &end.ending {
         Ending::Succeeded => "succeeded".into(),
         Ending::Failed { reason } => format!("failed: {reason}"),
@@ -224,6 +255,7 @@ fn described(end: &JobEnd) -> String {
         Ending::Cancelled => "was cancelled".into(),
         Ending::Expired => "was given up, because it was not done in time".into(),
     };
+    let ending = ending + &finished(end.finished_chunks, chunks);
     match &end.log_lost {
         Some(reason) => format!("{ending} (its log is not complete: {reason})"),
         None => ending,
@@ -246,16 +278,20 @@ impl Tool for JobTool {
                 "Submits a program that needs long or much computing, and returns the identifier of \
                  the job at once. The program starts in a folder of its own, finds its inputs in \
                  in/ and must write its outputs to out/. Use relative paths. It has no network, and \
-                 it may be started again from the beginning."
+                 it may be started again from the beginning. Split work of more than a few minutes \
+                 into chunks, so that an interruption costs little."
             }
             Kind::Status => "Shows how a job is doing and the end of its log. It can wait for it.",
-            Kind::Result => "Returns the outputs of a job that succeeded, as artefacts.",
+            Kind::Result => {
+                "Returns the outputs of a job that succeeded, as artefacts. Of a job with chunks that \
+                 did not succeed, it returns those of the finished chunks."
+            }
             Kind::Cancel => "Stops a job.",
         }
     }
 
     fn version(&self) -> &'static str {
-        "1"
+        "2"
     }
 
     fn input_schema(&self) -> Value {
@@ -284,7 +320,19 @@ impl Tool for JobTool {
                     "minutes": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "It is stopped after this time.",
+                        "description": "It is stopped after this time. With chunks, this counts \
+                                        for each of them.",
+                    },
+                    "chunks": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MOST_CHUNKS,
+                        "description": "Runs the program this many times, one after the other. \
+                                        RIZY_CHUNK holds which one it is, from 1, and RIZY_CHUNKS \
+                                        how many there are. Each must write its whole state to \
+                                        out/checkpoint, and the next one finds it as \
+                                        in/checkpoint, but no other earlier output. The outputs \
+                                        are kept for each chunk.",
                     },
                     "gpu": {
                         "type": "string",

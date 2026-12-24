@@ -187,7 +187,7 @@ hosts = ["huggingface.co"]
 | **We do** | That is so for services that go on without us. On this computer the program ends together with Rizy. The job is found again and its program is started again. |
 | **Why** | A sandbox that outlives Rizy would have nobody to enforce its time limit. That it ends with Rizy was decided in phase 4. |
 | **What stays** | No job is lost, and none runs twice at the same time. |
-| **The price** | The work so far is lost until part 2 adds checkpoints. Then only the work since the last one is. |
+| **The price** | The work since the last checkpoint is lost. A job without chunks starts from the beginning. |
 
 ### 19. An environment that is not there is a reason to refuse
 
@@ -214,7 +214,7 @@ hosts = ["huggingface.co"]
 | **The PRD says** | The time to live is honoured (FR-7.2), without saying what it covers. |
 | **We do** | It counts from the moment the job was submitted, also while Rizy is not running. After it, the job is stopped or not started at all. The time limit of the program is separate. |
 | **Why** | Otherwise a forgotten job could start weeks later. |
-| **The price** | A long queue can use up the time. A week is the default. |
+| **The price** | A long queue can use up the time. A week is the default. If an agent asks for longer work, it is twice the time of the work, which can be at most 30 days. |
 
 ### 22. The number of processors is told, not enforced
 
@@ -233,3 +233,30 @@ hosts = ["huggingface.co"]
 | **We do** | The call that submits a job is recorded with its own tier, `in_process`. The tier of the job itself is in the audit log for each start, and with its results in the store. |
 | **Why** | A job starts later, perhaps when no session is open. The published trace format has no field for it and does not change. |
 | **The price** | Whoever has only a trace at the level `metadata` cannot see how a job was protected. |
+
+### 24. The time limit of a job counts for each chunk
+
+| | |
+| --- | --- |
+| **The PRD says** | A job has a time limit, and long simulations run as a chain of short chunks (FR-7.1). It does not say how the two fit together. |
+| **We do** | The limit counts for each chunk. A job is refused if its time to live is shorter than the limit times the number of chunks. |
+| **Why** | A chunk that hangs is noticed after minutes and not after days. Time lost through interruptions does not count against the program. |
+| **The price** | Whoever wants to know the longest total time has to multiply. The approval in part 3 has to do that too. |
+
+### 25. Finished chunks are kept, even if the job fails
+
+| | |
+| --- | --- |
+| **The PRD says** | Each chunk uploads its output and a checkpoint (FR-7.1). It does not say what happens to them if a later one fails. |
+| **We do** | If a job with chunks fails, is cancelled or expires, the outputs of its finished chunks and the latest checkpoint can still be collected. A job without chunks has no outputs unless it succeeded. |
+| **Why** | Hours of good work can be in them. Each finished chunk ended without an error and is complete. |
+| **The price** | A result can be only a part. The job says so, with the number of finished chunks. |
+
+### 26. A job that is interrupted again and again is given up
+
+| | |
+| --- | --- |
+| **The PRD says** | Interruption is a normal event, not an error (FR-7.3). |
+| **We do** | That holds, but if the place loses the job 20 times without one finished chunk in between, the job fails and says that it may need shorter chunks. Closing Rizy does not count. |
+| **Why** | It would never finish, and could cost money until it expires. |
+| **The price** | A very unlucky job is given up although it could have worked. Its finished chunks are kept. |

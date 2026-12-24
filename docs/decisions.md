@@ -17,8 +17,8 @@ Written on 2026-12-24, last changed in phase 5. This is the overview: the reason
 | 4 Safety, part 2: safe paths and project trust | FR-6.2, 6.7 | merged, pull request 8 |
 | 4 Safety, part 3: the network gate | FR-6.6 | merged, pull request 9 |
 | 4 Safety, part 4: virtual machines | FR-6.4, without graphics cards | merged, pull request 10 |
-| 5 Compute fabric, part 1: jobs on this computer | FR-7.1, 7.2 | on `phase-5-local-jobs` |
-| 5 Compute fabric, part 2: chunks and checkpoints, the parity suite | FR-7.3, start of 7.6 | next |
+| 5 Compute fabric, part 1: jobs on this computer | FR-7.1, 7.2 | merged, pull request 11 |
+| 5 Compute fabric, part 2: chunks and checkpoints, the parity suite | FR-7.3, start of 7.6 | on `phase-5-checkpoints` |
 | 5 Compute fabric, part 3: asking before spending | FR-7.5 | planned |
 | 5 Compute fabric, part 4: Google Colab | FR-7.4 | planned |
 | 5 Compute fabric, part 5: one paid service or a cluster | rest of FR-7.4 and 7.6 | planned, the user chooses which |
@@ -108,5 +108,7 @@ version with its own files. CI checks this on pull requests.
   user's service `user@1000` did not start.
 - **Jobs.** No command submits or runs them yet. Nothing deletes old job logs or old results. The number of
   processors is told to the program, not enforced, and nothing limits how much disk a running job fills.
+- **Backend parity.** The suite covers this computer and a simulated service. Colab and paid services join it with
+  parts 4 and 5.
 - **Local model servers.** They are found, but not registered while running (FR-2.4).
 - **Reference databases and InChIKeys.** They come with FR-10.

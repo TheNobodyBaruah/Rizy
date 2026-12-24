@@ -12,7 +12,7 @@ use harness_sandbox::ProcessSandbox;
 use std::{
     fs,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -134,12 +134,7 @@ async fn after_a_kill_a_job_is_neither_orphaned_nor_duplicated() {
     // the clock.
     let work = "for i in $(seq 30); do echo tick; sleep 0.1; done; echo done > out/result";
     let id = jobs.submit(with_result(script(work))).await.unwrap();
-    let mut other = Command::new(std::env::current_exe().unwrap())
-        .args(["works_until_killed", "--exact", "--ignored"])
-        .env(SITE, folder.path())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut other = another_rizy(folder.path());
     let start = Instant::now();
     while jobs.log(id, 0).unwrap().is_empty() {
         assert!(start.elapsed() < Duration::from_secs(20), "it never began");
@@ -163,6 +158,36 @@ async fn after_a_kill_a_job_is_neither_orphaned_nor_duplicated() {
         "{end:?}"
     );
     assert_eq!(result(&site, &end), b"done\n");
+}
+
+/// FR-7.3: the run is killed after chunk four, and another process goes on.
+#[tokio::test]
+async fn a_kill_after_chunk_four_changes_nothing_in_the_result() {
+    let folder = tempfile::tempdir().unwrap();
+    let site = Site::at(folder.path(), Duration::from_secs(1));
+    let jobs = site.jobs(local(&site));
+    let whole = run(&jobs, spring(&site, Some(10), "0")).await;
+    let id = jobs.submit(spring(&site, Some(10), "0.3")).await.unwrap();
+    let mut other = another_rizy(folder.path());
+    wait_for_chunk(&jobs, id, 4).await;
+    other.kill().unwrap();
+    other.wait().unwrap();
+    let end = finish(&jobs, id).await;
+    assert_eq!((&end.ending, end.finished_chunks), (&Ending::Succeeded, 10));
+    assert_eq!(end.outputs, whole.outputs);
+    let starts = starts(&jobs, id);
+    for chunk in 1..=4 {
+        assert_eq!(starts[&chunk], 1, "chunk {chunk} of {starts:?}");
+    }
+}
+
+fn another_rizy(folder: &Path) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["works_until_killed", "--exact", "--ignored"])
+        .env(SITE, folder)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 /// Whether some process still works in a folder with this name.

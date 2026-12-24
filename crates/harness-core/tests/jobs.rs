@@ -27,6 +27,8 @@ struct Quick {
     content: ContentStore,
     specs: Mutex<Vec<JobSpec>>,
     ending: Option<Finished>,
+    /// Chunks that end well before `ending` comes true.
+    good: usize,
 }
 
 impl Backend for Quick {
@@ -59,8 +61,8 @@ impl Backend for Quick {
         let specs = self.specs.lock().unwrap();
         let state = match (specs.last(), &self.ending) {
             (None, _) => State::Missing,
-            (Some(_), Some(ending)) => State::Ended(ending.clone()),
-            (Some(spec), None) => {
+            (Some(_), Some(ending)) if specs.len() > self.good => State::Ended(ending.clone()),
+            (Some(spec), _) => {
                 let made = spec.inputs.values().next().copied();
                 let made = made.unwrap_or_else(|| self.content.put(b"made").unwrap());
                 let outputs = spec.outputs.iter().map(|name| (name.clone(), made));
@@ -93,12 +95,17 @@ struct Lab {
 
 impl Lab {
     fn new(ending: Option<Finished>) -> Self {
+        Self::after(0, ending)
+    }
+
+    fn after(good: usize, ending: Option<Finished>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let content = ContentStore::open(&dir.path().join("content")).unwrap();
         let quick = Arc::new(Quick {
             content,
             specs: Mutex::default(),
             ending,
+            good,
         });
         Self::with(dir, "quick", quick.clone(), quick)
     }
@@ -253,6 +260,77 @@ async fn a_failed_job_is_an_error_for_the_model() {
     );
 }
 
+#[tokio::test]
+async fn an_agent_can_ask_for_chunks() {
+    let lab = Lab::new(None);
+    let raw = lab.raw(b"start here");
+    let mut submit = request(&json!({ "start": raw.to_string() }));
+    submit["chunks"] = json!(3);
+    // Longer than a job usually lives.
+    submit["minutes"] = json!(5000);
+    let job = job_in(&lab.agent(None, ("job_submit", submit)).await);
+    let said = lab.agent(None, ("job_status", json!({ "job": job }))).await;
+    assert!(said.contains("waiting"), "{said}");
+    let working = tokio::spawn(lab.jobs.clone().work());
+    let wait = json!({ "job": job, "wait_seconds": 60 });
+    let said = lab.agent(None, ("job_status", wait)).await;
+    working.abort();
+    assert!(
+        said.contains("succeeded") && said.contains("3 of 3 chunks"),
+        "{said}"
+    );
+    let said = lab.agent(None, ("job_result", json!({ "job": job }))).await;
+    assert!(
+        said.contains("1/path, 2/path, 3/path, checkpoint"),
+        "{said}"
+    );
+    let lineage = lab.archive.manifest.lineage(artefact_in(&said)).unwrap();
+    assert_eq!(lineage[1].0, raw);
+}
+
+/// It would hold a place practically for ever.
+#[tokio::test]
+async fn an_agent_cannot_ask_for_months() {
+    let lab = Lab::new(None);
+    for (minutes, chunks) in [(u64::MAX, None), (43_201, None), (1000, Some(44))] {
+        let mut submit = request(&json!({}));
+        submit["minutes"] = json!(minutes);
+        if let Some(chunks) = chunks {
+            submit["chunks"] = json!(chunks);
+        }
+        let said = lab.agent(None, ("job_submit", submit)).await;
+        assert!(
+            said.starts_with("error: ") && said.contains("30 days"),
+            "{said}"
+        );
+    }
+}
+
+/// Hours of work can be in them.
+#[tokio::test]
+async fn finished_chunks_of_a_failed_job_can_be_collected() {
+    let reason = "the program ended with code 3".into();
+    let lab = Lab::after(2, Some(Finished::Failed { reason }));
+    let mut submit = request(&json!({}));
+    submit["chunks"] = json!(4);
+    let job = job_in(&lab.agent(None, ("job_submit", submit)).await);
+    let working = tokio::spawn(lab.jobs.clone().work());
+    let wait = json!({ "job": job, "wait_seconds": 60 });
+    lab.agent(None, ("job_status", wait)).await;
+    working.abort();
+    let said = lab.agent(None, ("job_result", json!({ "job": job }))).await;
+    assert!(said.starts_with("result: "), "{said}");
+    for part in [
+        "failed",
+        "code 3",
+        "2 of 4 chunks",
+        "1/path, 2/path, checkpoint",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    artefact_in(&said);
+}
+
 /// Otherwise a session without protection, which may use a cloud model, could read them.
 #[tokio::test]
 async fn jobs_with_more_sensitive_data_are_out_of_reach() {
@@ -310,24 +388,7 @@ async fn nonsense_is_answered_and_does_not_end_the_run() {
 #[tokio::test]
 #[ignore = "needs /dev/kvm, which the hooks do not have"]
 async fn a_short_simulation_runs_in_a_sandbox_and_its_trajectory_is_stored() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    fs::create_dir(&home).unwrap();
-    let folder = std::env::var_os("RIZY_VM_FILES").map(PathBuf::from);
-    let usual = || Path::new(&std::env::var_os("HOME").unwrap()).join(".cache/rizy-vm");
-    let files = MachineFiles::in_folder(&folder.unwrap_or_else(usual));
-    let mut outer = ProcessSandbox::new(&home);
-    outer.cgroups = Some(std::env::var_os("RIZY_TEST_CGROUPS").is_some());
-    let content = ContentStore::open(&dir.path().join("content")).unwrap();
-    let machine = Arc::new(MicroVm::new(outer, files));
-    let work = dir.path().join("work");
-    let local = Local::new(&work, &home, content.clone(), vec![machine]);
-    let quick = Arc::new(Quick {
-        content,
-        specs: Mutex::default(),
-        ending: None,
-    });
-    let lab = Lab::with(dir, "local", Arc::new(local), quick);
+    let lab = real_lab();
     let raw = lab.raw(b"0.5 0.0");
 
     // A weight on a spring, in 1000 small steps.
@@ -370,4 +431,73 @@ print('finished')
         .parse()
         .unwrap();
     assert!((last - 0.5 * 10_f64.cos()).abs() < 0.01, "{last}");
+}
+
+/// A lab whose jobs run in real virtual machines.
+fn real_lab() -> Lab {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let folder = std::env::var_os("RIZY_VM_FILES").map(PathBuf::from);
+    let usual = || Path::new(&std::env::var_os("HOME").unwrap()).join(".cache/rizy-vm");
+    let files = MachineFiles::in_folder(&folder.unwrap_or_else(usual));
+    let mut outer = ProcessSandbox::new(&home);
+    outer.cgroups = Some(std::env::var_os("RIZY_TEST_CGROUPS").is_some());
+    let content = ContentStore::open(&dir.path().join("content")).unwrap();
+    let machine = Arc::new(MicroVm::new(outer, files));
+    let work = dir.path().join("work");
+    let local = Local::new(&work, &home, content.clone(), vec![machine]);
+    let quick = Arc::new(Quick {
+        content,
+        specs: Mutex::default(),
+        ending: None,
+        good: 0,
+    });
+    Lab::with(dir, "local", Arc::new(local), quick)
+}
+
+/// Each chunk gets a machine of its own.
+#[tokio::test]
+#[ignore = "needs /dev/kvm, which the hooks do not have"]
+async fn a_simulation_in_chunks_runs_in_virtual_machines() {
+    let lab = real_lab();
+    let raw = lab.raw(b"0");
+    let count = "
+import os
+state = 'in/checkpoint' if os.path.exists('in/checkpoint') else 'in/start'
+number = int(open(state).read())
+with open('out/path', 'w') as path:
+    for number in range(number + 1, number + 6):
+        path.write(f'{number}\\n')
+open('out/checkpoint', 'w').write(str(number))
+print('in the machine:', *sorted(os.listdir('in')))
+";
+    let submit = json!({
+        "program": "python3", "args": ["-c", count], "inputs": { "start": raw.to_string() },
+        "outputs": ["path"], "chunks": 3, "cpus": 1, "memory_mb": 512, "minutes": 1,
+        "why": "to see it count",
+    });
+    let job = job_in(&lab.agent(None, ("job_submit", submit)).await);
+    let working = tokio::spawn(lab.jobs.clone().work());
+    let wait = json!({ "job": job, "wait_seconds": 90 });
+    let said = lab.agent(None, ("job_status", wait)).await;
+    working.abort();
+    assert!(
+        said.contains("succeeded") && said.contains("3 of 3 chunks"),
+        "{said}"
+    );
+    assert_eq!(
+        said.matches("in the machine: checkpoint start\n").count(),
+        2,
+        "{said}"
+    );
+    let end = lab.jobs.status(job.parse().unwrap()).unwrap();
+    let harness_compute::JobState::Ended(end) = end.state else {
+        panic!("{end:?}")
+    };
+    let read = |name: &str| lab.archive.content.get(end.outputs[name]).unwrap();
+    let path = [read("1/path"), read("2/path"), read("3/path")].concat();
+    let expected: String = (1..=15).map(|number| format!("{number}\n")).collect();
+    assert_eq!(String::from_utf8(path).unwrap(), expected);
+    assert_eq!(read("checkpoint"), b"15");
 }

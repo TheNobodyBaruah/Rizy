@@ -1,0 +1,14 @@
+{
+  "environment": { "kind": "installed" },
+  "inputs": { "data": "blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" },
+  "program": "bash",
+  "args": ["-c", "cat in/data"],
+  "env": { "SEED": "7" },
+  "needs": { "cpus": 1, "memory": 1048576, "gpu": null, "time": { "secs": 90, "nanos": 0 } },
+  "outputs": ["result"],
+  "chunks": 10,
+  "data_class": "internal",
+  "untrusted": true,
+  "expires_after": { "secs": 3600, "nanos": 0 },
+  "about": { "why": "a made-up example in chunks" }
+}

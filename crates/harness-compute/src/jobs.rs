@@ -1,6 +1,8 @@
 //! Keeping track of jobs, also across restarts (FR-7.2).
 
-use crate::{Backend, BackendError, Finished, JobSpec, Launch, LaunchId, Look, State};
+use crate::{
+    Backend, BackendError, Finished, JobSpec, Launch, LaunchId, Look, State, spec::CHECKPOINT,
+};
 use harness_sandbox::AuditLog;
 use harness_store::{
     ContentHash, ContentStore, DataClass, Database, Id, JobLease, StoreError, create_folder,
@@ -28,6 +30,12 @@ const PART: u64 = 1 << 20;
 
 /// How often our own code may crash with a job before the job is given up.
 const CRASHES: u32 = 3;
+
+/// How often a place may lose a job before a chunk is finished. After that the job is given up.
+const LOSSES: u32 = 20;
+
+/// Bytes kept of the log of a job, of all its launches together.
+const LONGEST_LOG: u64 = 64 << 20;
 
 /// Who acts, for the audit log.
 const ACTOR: &str = "jobs";
@@ -87,15 +95,19 @@ pub enum Ending {
 pub struct JobEnd {
     /// How it ended.
     pub ending: Ending,
-    /// Its outputs by name. There are none unless it succeeded.
+    /// Its outputs by name. Without chunks there are none unless it succeeded. With chunks, those
+    /// of all finished ones are here, such as `07/path`, and the latest `checkpoint`.
     pub outputs: BTreeMap<String, ContentHash>,
     /// What its program wrote, if it wrote anything.
     pub log: Option<ContentHash>,
     /// Why the log is missing or not complete, if it could not be written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_lost: Option<String>,
-    /// How often it was started.
+    /// How often its program was started. Each chunk needs a start.
     pub launches: u32,
+    /// How many chunks were finished.
+    #[serde(default)]
+    pub finished_chunks: u32,
     /// Which backend ran it.
     pub backend: String,
     /// Where and how protected it ran.
@@ -109,8 +121,10 @@ pub enum JobState {
     Waiting,
     /// It was started, and nobody has seen its end yet.
     Running {
-        /// How often it was started.
+        /// How often its program was started. Each chunk needs a start.
         launches: u32,
+        /// How many chunks are finished. The job says how many there are.
+        finished_chunks: u32,
     },
     /// It is over.
     Ended(JobEnd),
@@ -123,6 +137,8 @@ pub struct JobStatus {
     pub spec: JobSpec,
     /// How far it is.
     pub state: JobState,
+    /// What the next chunk continues from, or the last state if it is over.
+    pub checkpoint: Option<ContentHash>,
 }
 
 /// What the database keeps of a job from the start.
@@ -133,11 +149,23 @@ struct Submitted {
     at_ms: u64,
 }
 
-/// What it keeps of its progress.
+/// What it keeps of its progress. Earlier versions did not write all of this.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Progress {
     /// The latest start, written down before it happens. 0 means none.
     launch: u32,
+    /// Whether the latest start is done with, because its chunk is finished. It only has to be
+    /// cleared. This is written together with the chunk, so none is counted twice.
+    is_collected: bool,
+    /// How many chunks are finished.
+    chunks: u32,
+    /// Their outputs.
+    outputs: BTreeMap<String, ContentHash>,
+    /// What the latest of them left.
+    checkpoint: Option<ContentHash>,
+    /// How often the job was lost since then.
+    losses: u32,
     /// How long the log was before that.
     log_start: u64,
     /// Why the log is not kept any more.
@@ -220,17 +248,20 @@ impl Jobs {
     pub fn status(&self, id: Id) -> Result<JobStatus, StoreError> {
         let job = self.database.job(id)?.ok_or(StoreError::UnknownJob(id))?;
         let submitted: Submitted = serde_json::from_value(job.input)?;
-        let state = match (job.result, job.checkpoint) {
-            (Some(end), _) => JobState::Ended(serde_json::from_value(end)?),
-            (None, Some(progress)) => match serde_json::from_value(progress)? {
-                Progress { launch: 0, .. } => JobState::Waiting,
-                Progress { launch, .. } => JobState::Running { launches: launch },
+        let progress = job.checkpoint.map(serde_json::from_value).transpose()?;
+        let progress: Progress = progress.unwrap_or_default();
+        let state = match job.result {
+            Some(end) => JobState::Ended(serde_json::from_value(end)?),
+            None if progress.launch == 0 => JobState::Waiting,
+            None => JobState::Running {
+                launches: progress.launch,
+                finished_chunks: progress.chunks,
             },
-            (None, None) => JobState::Waiting,
         };
         Ok(JobStatus {
             spec: submitted.spec,
             state,
+            checkpoint: progress.checkpoint,
         })
     }
 
@@ -292,6 +323,7 @@ impl Jobs {
                         renewed: Instant::now(),
                         progress: Progress::default(),
                         place: Value::Null,
+                        was_seen: false,
                     };
                     let has_crashed = crashes.get(&job.id).is_some_and(|times| *times >= CRASHES);
                     let task = if has_crashed {
@@ -365,6 +397,8 @@ struct Held {
     renewed: Instant,
     progress: Progress,
     place: Value,
+    /// Whether the latest start worked, as far as this process knows.
+    was_seen: bool,
 }
 
 impl Held {
@@ -416,16 +450,24 @@ impl Held {
             }
             if Instant::now() >= next_look {
                 next_look = Instant::now() + backend.poll_every();
+                let nothing_there = Look {
+                    log: Vec::new(),
+                    state: State::Missing,
+                };
                 let look = match self.launch_id() {
+                    // Before the next chunk starts, nothing may be left of the last one.
+                    Some(id) if self.progress.is_collected => {
+                        match self.keeping(backend.clear(id)).await? {
+                            Err(BackendError::Later(reason)) => Err(BackendError::Later(reason)),
+                            Ok(()) | Err(BackendError::Refused(_)) => Ok(nothing_there),
+                        }
+                    }
                     Some(id) => {
                         let from = self.log_length();
                         let from = from.saturating_sub(self.progress.log_start);
                         self.keeping(backend.look(id, from)).await?
                     }
-                    None => Ok(Look {
-                        log: Vec::new(),
-                        state: State::Missing,
-                    }),
+                    None => Ok(nothing_there),
                 };
                 match look {
                     Err(BackendError::Later(_)) => {}
@@ -436,11 +478,21 @@ impl Held {
                         self.keep_log(&log);
                         match state {
                             State::Missing => {
+                                if std::mem::take(&mut self.was_seen) {
+                                    self.progress.losses += 1;
+                                }
+                                if self.progress.losses >= LOSSES {
+                                    let reason = format!(
+                                        "it was interrupted {LOSSES} times without finishing \
+                                         anything. It may need shorter chunks"
+                                    );
+                                    return self.end(Ending::Failed { reason }, nothing()).await;
+                                }
                                 if let Err(reason) = self.launch(&spec).await? {
                                     return self.end(Ending::Failed { reason }, nothing()).await;
                                 }
                             }
-                            State::Running => {}
+                            State::Running => self.was_seen = true,
                             // There can be more of the log.
                             State::Ended(_)
                                 if !log.is_empty() && self.progress.log_lost.is_none() =>
@@ -449,7 +501,18 @@ impl Held {
                                 continue;
                             }
                             State::Ended(Finished::Succeeded { outputs }) => {
-                                return self.end(Ending::Succeeded, outputs).await;
+                                let Some(chunks) = spec.chunks else {
+                                    return self.end(Ending::Succeeded, outputs).await;
+                                };
+                                if let Err(reason) = self.collect(chunks, outputs) {
+                                    return self.end(Ending::Failed { reason }, nothing()).await;
+                                }
+                                if self.progress.chunks >= chunks {
+                                    return self.end(Ending::Succeeded, nothing()).await;
+                                }
+                                self.save()?;
+                                next_look = Instant::now();
+                                continue;
                             }
                             State::Ended(Finished::Failed { reason }) => {
                                 return self.end(Ending::Failed { reason }, nothing()).await;
@@ -473,10 +536,16 @@ impl Held {
     }
 
     fn keep_log(&mut self, part: &[u8]) {
-        if self.progress.log_lost.is_none() {
-            let written = self.jobs.append(self.id, part);
-            self.kept(written);
+        if part.is_empty() || self.progress.log_lost.is_some() {
+            return;
         }
+        if self.log_length() >= LONGEST_LOG {
+            let reason = format!("it is longer than {} MB", LONGEST_LOG >> 20);
+            self.progress.log_lost = Some(reason);
+            return;
+        }
+        let written = self.jobs.append(self.id, part);
+        self.kept(written);
     }
 
     /// Notes why something about the log did not work.
@@ -485,6 +554,28 @@ impl Held {
             self.progress.log_lost.get_or_insert(error.to_string());
             T::default()
         })
+    }
+
+    /// Notes that the latest launch has finished a chunk.
+    fn collect(
+        &mut self,
+        chunks: u32,
+        mut outputs: BTreeMap<String, ContentHash>,
+    ) -> Result<(), String> {
+        let checkpoint = outputs.remove(CHECKPOINT);
+        let checkpoint = checkpoint.ok_or("a chunk was finished without a checkpoint")?;
+        let progress = &mut self.progress;
+        progress.chunks += 1;
+        progress.checkpoint = Some(checkpoint);
+        progress.is_collected = true;
+        progress.losses = 0;
+        self.was_seen = false;
+        // With zeros in front, the names are in the order of the chunks.
+        let (number, width) = (progress.chunks, chunks.to_string().len());
+        let outputs = outputs.into_iter();
+        let outputs = outputs.map(|(name, hash)| (format!("{number:0width$}/{name}"), hash));
+        progress.outputs.extend(outputs);
+        Ok(())
     }
 
     fn launch_id(&self) -> Option<LaunchId> {
@@ -538,20 +629,29 @@ impl Held {
     async fn launch(&mut self, spec: &Arc<JobSpec>) -> Result<Result<(), String>, StoreError> {
         self.progress.log_start = self.log_length();
         self.progress.launch += 1;
+        self.progress.is_collected = false;
         self.save()?;
         // The program only: arguments can hold what the user pasted.
-        if let Err(error) = self.write("job_started", json!({ "program": spec.program })) {
+        let mut started = json!({ "program": spec.program });
+        if spec.chunks.is_some() {
+            started["chunk"] = json!(self.progress.chunks + 1);
+        }
+        if let Err(error) = self.write("job_started", started) {
             return Ok(Err(format!("it was not started: {error}")));
         }
         let (job, number) = (self.id, self.progress.launch);
         let launch = Launch {
             id: LaunchId { job, number },
-            spec: Arc::clone(spec),
+            spec: Arc::new(spec.chunk(self.progress.chunks, self.progress.checkpoint)),
         };
         let backend = Arc::clone(&self.backend);
         Ok(match self.keeping(backend.launch(launch)).await? {
-            // If it did not start, the next look finds nothing, and it is started again.
-            Ok(()) | Err(BackendError::Later(_)) => Ok(()),
+            Ok(()) => {
+                self.was_seen = true;
+                Ok(())
+            }
+            // The next look finds nothing, and it is started again.
+            Err(BackendError::Later(_)) => Ok(()),
             Err(BackendError::Refused(reason)) => Err(reason),
         })
     }
@@ -570,12 +670,18 @@ impl Held {
         } else {
             None
         };
+        // Finished chunks stay useful however the job ended.
+        let mut all = std::mem::take(&mut self.progress.outputs);
+        all.extend(outputs);
+        let checkpoint = self.progress.checkpoint;
+        all.extend(checkpoint.map(|hash| (CHECKPOINT.into(), hash)));
         let mut end = JobEnd {
             ending,
-            outputs,
+            outputs: all,
             log,
             log_lost: self.progress.log_lost.clone(),
             launches: self.progress.launch,
+            finished_chunks: self.progress.chunks,
             backend: self.backend.name().into(),
             place: self.place.clone(),
         };

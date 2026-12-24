@@ -2,6 +2,12 @@
 #![allow(dead_code, reason = "not every test program needs everything")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(target_os = "linux")]
+mod cloud;
+
+#[cfg(target_os = "linux")]
+#[allow(unused_imports, reason = "not every test program needs them")]
+pub use cloud::{Cloud, Open};
 use harness_compute::{
     Backend, BackendError, BoxFuture, Finished, JobEnd, JobSpec, JobState, Jobs, Launch, LaunchId,
     Local, Look, Most, Needs, Settings, State,
@@ -370,4 +376,101 @@ pub fn result(site: &Site, end: &JobEnd) -> Vec<u8> {
         .get("result")
         .unwrap_or_else(|| panic!("{end:?}"));
     site.content.get(*hash).unwrap()
+}
+
+/// A weight on a spring: 100 steps, in as many chunks as it is told. It says which chunk it
+/// computes and which files it got.
+const SPRING: &str = "
+import os, time
+chunk = int(os.environ.get('RIZY_CHUNK', 1))
+chunks = int(os.environ.get('RIZY_CHUNKS', 1))
+print('chunk', chunk, 'has', *sorted(os.listdir('in')), flush=True)
+time.sleep(float(os.environ.get('PAUSE', 0)))
+state = 'in/checkpoint' if chunk > 1 else 'in/start'
+place, speed = map(float, open(state).read().split())
+with open('out/path', 'w') as path:
+    for step in range((chunk - 1) * 100 // chunks, chunk * 100 // chunks):
+        speed -= place * 0.1
+        place += speed * 0.1
+        path.write(f'{step} {place!r}\\n')
+open('out/checkpoint', 'w').write(f'{place!r} {speed!r}')
+";
+
+/// The simulation in one piece, or in chunks that each take a moment.
+pub fn spring(site: &Site, chunks: Option<u32>, pause: &str) -> JobSpec {
+    let mut spec = spec("python3");
+    spec.args = vec!["-c".into(), SPRING.into()];
+    spec.env.insert("PAUSE".into(), pause.into());
+    let start = site.content.put(b"0.5 0.0").unwrap();
+    spec.inputs.insert("start".into(), start);
+    spec.outputs = vec!["path".into()];
+    if chunks.is_none() {
+        spec.outputs.push("checkpoint".into());
+    }
+    spec.chunks = chunks;
+    spec
+}
+
+/// Its places at all steps, and its last state.
+pub fn moved(site: &Site, end: &JobEnd) -> (Vec<f64>, Vec<f64>) {
+    let text = |hash: &ContentHash| String::from_utf8(site.content.get(*hash).unwrap()).unwrap();
+    let paths = end
+        .outputs
+        .iter()
+        .filter(|(name, _)| name.ends_with("path"));
+    let path: String = paths.map(|(_, hash)| text(hash)).collect();
+    let mut places = Vec::new();
+    for (number, line) in path.lines().enumerate() {
+        let (step, place) = line.split_once(' ').unwrap();
+        assert_eq!(step, number.to_string(), "the steps are in order");
+        places.push(place.parse().unwrap());
+    }
+    let last = text(&end.outputs["checkpoint"]);
+    let last = last.split(' ').map(|one| one.parse().unwrap());
+    (places, last.collect())
+}
+
+/// Equal but for the last digits.
+pub fn assert_same(one: &(Vec<f64>, Vec<f64>), two: &(Vec<f64>, Vec<f64>)) {
+    for (one, two) in [(&one.0, &two.0), (&one.1, &two.1)] {
+        assert_eq!(one.len(), two.len());
+        let mut pairs = one.iter().zip(two);
+        assert!(pairs.all(|(one, two)| (one - two).abs() < 1e-9));
+    }
+}
+
+/// Works until so many chunks are finished, and then stops as Rizy does.
+pub async fn work_until_chunk(jobs: &Arc<Jobs>, id: Id, chunk: u32) {
+    let seen = wait_for_chunk(jobs, id, chunk);
+    tokio::select! {
+        () = seen => {}
+        stopped = Arc::clone(jobs).work() => panic!("{stopped:?}"),
+    }
+}
+
+pub async fn wait_for_chunk(jobs: &Jobs, id: Id, chunk: u32) {
+    let until = async {
+        loop {
+            match jobs.status(id).unwrap().state {
+                JobState::Running {
+                    finished_chunks, ..
+                } if finished_chunks >= chunk => return,
+                JobState::Ended(end) => panic!("it is over: {end:?}"),
+                _ => sleep(Duration::from_millis(5)).await,
+            }
+        }
+    };
+    let seen = timeout(Duration::from_secs(60), until).await;
+    seen.expect("the chunk was never finished");
+}
+
+/// How often each chunk was started, going by the log.
+pub fn starts(jobs: &Jobs, id: Id) -> BTreeMap<u32, usize> {
+    let log = String::from_utf8(jobs.log(id, 0).unwrap()).unwrap();
+    let mut starts = BTreeMap::new();
+    for line in log.lines().filter_map(|line| line.strip_prefix("chunk ")) {
+        let chunk = line.split(' ').next().unwrap().parse().unwrap();
+        *starts.entry(chunk).or_default() += 1;
+    }
+    starts
 }

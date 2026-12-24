@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions, Permissions, TryLockError},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
@@ -55,7 +55,7 @@ struct Running {
     task: JoinHandle<()>,
     state: Arc<Mutex<State>>,
     /// Held as long as the program could run, also by the task.
-    _lock: Arc<File>,
+    _lock: Arc<Lock>,
 }
 
 impl Drop for Running {
@@ -105,7 +105,7 @@ impl Local {
 
     /// Makes sure that no other process runs this job. The lock ends with whoever holds it, however
     /// that happens.
-    fn lock(&self, job: Id) -> Result<File, BackendError> {
+    fn lock(&self, job: Id) -> Result<Lock, BackendError> {
         let folder = self.folder(job);
         // Waiting would not help, and nobody would see why nothing happens.
         let refused = |error: io::Error| {
@@ -113,16 +113,15 @@ impl Local {
             BackendError::Refused(format!("its folder {folder} cannot be used: {error}"))
         };
         create_folder(&folder).map_err(refused)?;
+        let path = folder.join("lock");
         let mut options = OpenOptions::new();
         let options = options.create(true).truncate(false).write(true);
-        let lock = options.open(folder.join("lock")).map_err(refused)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(lock),
-            Err(TryLockError::WouldBlock) => {
-                let reason = "another process still runs this job";
-                Err(BackendError::Later(reason.into()))
-            }
-            Err(TryLockError::Error(error)) => Err(refused(error)),
+        let file = options.open(&path).map_err(refused)?;
+        match Lock::take(file, &path).map_err(refused)? {
+            Some(lock) => Ok(lock),
+            None => Err(BackendError::Later(
+                "another process still runs this job, or has just cleaned up after it".into(),
+            )),
         }
     }
 
@@ -271,6 +270,36 @@ impl Backend for Local {
     }
 }
 
+/// The right to run a job. A program that is just being started has a copy of all open files for a
+/// moment, so closing ours is not enough to give the right back.
+struct Lock(File);
+
+impl Lock {
+    /// Takes the lock on the file at `path`, unless someone else has it.
+    fn take(file: File, path: &Path) -> io::Result<Option<Self>> {
+        match file.try_lock() {
+            // Whoever had it before may have deleted the file. Then this lock protects nothing,
+            // because others would lock a new one.
+            Ok(()) => Ok(is_at(&file, path).then_some(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Whether this is still the file at `path`.
+fn is_at(file: &File, path: &Path) -> bool {
+    let place = |found: io::Result<fs::Metadata>| found.map(|file| (file.dev(), file.ino())).ok();
+    let own = place(file.metadata());
+    own.is_some() && own == place(fs::metadata(path))
+}
+
 /// One launch, from its inputs to its outputs.
 struct Work {
     sandbox: Arc<dyn Sandbox>,
@@ -280,7 +309,7 @@ struct Work {
     home: PathBuf,
     most: Most,
     launch: Launch,
-    lock: Arc<File>,
+    lock: Arc<Lock>,
 }
 
 impl Work {
@@ -449,4 +478,37 @@ fn unlock(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_ends_even_if_a_copy_of_its_file_is_still_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let content = ContentStore::open(&folder.path().join("content")).unwrap();
+        let local = Local::new(&folder.path().join("work"), folder.path(), content, vec![]);
+        let job = Id::generate();
+        let lock = local.lock(job).unwrap();
+        let _copy = lock.0.try_clone().unwrap();
+        assert!(local.lock(job).is_err());
+        drop(lock);
+        assert!(local.lock(job).is_ok());
+    }
+
+    /// One process opens the file, and before it can lock it another one cleans up.
+    #[test]
+    fn a_lock_on_a_deleted_file_does_not_count() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("lock");
+        let take = |file| Lock::take(file, &path).unwrap();
+        assert!(take(File::create(&path).unwrap()).is_some());
+        let early = File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(take(early.try_clone().unwrap()).is_none());
+        let other = take(File::create(&path).unwrap());
+        assert!(other.is_some());
+        assert!(take(early).is_none(), "two have the right to run the job");
+    }
 }
