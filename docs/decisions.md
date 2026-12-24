@@ -1,6 +1,6 @@
 # Decisions so far
 
-Written on 2026-12-23, during phase 4. This is the overview: the reasons behind each design decision are in
+Written on 2026-12-24, during phase 4. This is the overview: the reasons behind each design decision are in
 `docs/adr/`, the specification is `Rizy — product requirements document.md`, and what changed is in
 `CHANGELOG.md`.
 
@@ -15,8 +15,9 @@ Written on 2026-12-23, during phase 4. This is the overview: the reasons behind 
 | 3 Recording and replay | FR-5 | merged, pull requests 5 and 6 |
 | 4 Safety, part 1: the process sandbox | FR-6.1, 6.3, 6.5 | merged, pull request 7 |
 | 4 Safety, part 2: safe paths and project trust | FR-6.2, 6.7 | merged, pull request 8 |
-| 4 Safety, part 3: the network gate | FR-6.6 | on `phase-4-network-gate` |
-| 4 Safety, part 4: virtual machines | FR-6.4 | next |
+| 4 Safety, part 3: the network gate | FR-6.6 | merged, pull request 9 |
+| 4 Safety, part 4: virtual machines | FR-6.4, without graphics cards | on `phase-4-virtual-machines` |
+| Sandbox for graphics cards | the rest of FR-6.4 | open; programs that need one are refused |
 
 Only `rizy route explain`, `rizy route validate` and `rizy trust` can be run. Everything else is a library until
 the interfaces come in phase 7.

@@ -1861,6 +1861,7 @@ dependencies = [
 name = "harness-sandbox"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "bytes",
  "harness-layering",

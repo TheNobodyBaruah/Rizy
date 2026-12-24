@@ -44,7 +44,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, UnixListener},
     sync::Semaphore,
     task::{JoinHandle, JoinSet, spawn_blocking},
     time::timeout,
@@ -92,6 +92,27 @@ pub struct Gate {
     certificate: String,
     provider: Arc<CryptoProvider>,
     client: Arc<ClientConfig>,
+}
+
+/// Where connections to a gate arrive.
+pub(crate) enum Door {
+    /// In the network of a process sandbox.
+    Inside(TcpListener),
+    /// Behind the socket of a virtual machine.
+    Machine(UnixListener),
+}
+
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+impl Door {
+    async fn accept(&self) -> std::io::Result<Box<dyn Stream>> {
+        Ok(match self {
+            Self::Inside(listener) => Box::new(listener.accept().await?.0),
+            Self::Machine(listener) => Box::new(listener.accept().await?.0),
+        })
+    }
 }
 
 /// A key and what the program gets in its place.
@@ -192,6 +213,11 @@ impl Gate {
 
     /// Serves the program that connects to `listener`, until this is dropped.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+        self.attend(Door::Inside(listener)).await;
+    }
+
+    /// The same for either kind of listener.
+    pub(crate) async fn attend(self: Arc<Self>, door: Door) {
         let mut connections = JoinSet::new();
         let room = Arc::new(Semaphore::new(CONNECTIONS));
         loop {
@@ -199,7 +225,7 @@ impl Gate {
             let Ok(place) = Arc::clone(&room).acquire_owned().await else {
                 return;
             };
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok(stream) = door.accept().await else {
                 // Too many open files, for example. That can pass.
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -213,7 +239,7 @@ impl Gate {
     }
 
     /// One connection: a request for a tunnel, and then what is sent through it.
-    async fn connection(&self, stream: TcpStream) {
+    async fn connection(&self, stream: Box<dyn Stream>) {
         let opened = Mutex::new(None);
         let ask = service_fn(async |mut request: Request<Incoming>| {
             let answer = match self.tunnel(&request) {

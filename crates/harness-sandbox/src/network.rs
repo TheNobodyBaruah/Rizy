@@ -140,6 +140,26 @@ impl Network {
         Self { outside, ..self }
     }
 
+    /// The same, but with no other hosts than these and no other keys than theirs.
+    pub(crate) fn only(&self, hosts: &[String]) -> Result<Self, String> {
+        if let Some(host) = hosts.iter().find(|host| !self.hosts.contains(*host)) {
+            return Err(format!(
+                "it needs {host:?}, which is not in sandbox.network.hosts of the user's settings"
+            ));
+        }
+        let hosts: BTreeSet<String> = hosts.iter().cloned().collect();
+        let mut secrets = self.secrets.clone();
+        for secret in &mut secrets {
+            secret.hosts.retain(|host| hosts.contains(host));
+        }
+        secrets.retain(|secret| !secret.hosts.is_empty());
+        Ok(Self {
+            hosts,
+            secrets,
+            ..self.clone()
+        })
+    }
+
     /// Whether anything can be reached at all.
     #[must_use]
     pub fn is_open(&self) -> bool {

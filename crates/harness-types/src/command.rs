@@ -23,6 +23,14 @@ pub struct Command {
     pub stdin: Vec<u8>,
     /// How long it may take. Without one a default applies: there is always a limit.
     pub timeout: Option<Duration>,
+    /// Whether it could be hostile, such as code from a stranger or a model. Then it runs in a
+    /// virtual machine or not at all.
+    pub untrusted: bool,
+    /// Whether it needs a graphics card. Then it runs where only that is handed over, or not at all.
+    pub gpu: bool,
+    /// The hosts that an untrusted program has to reach, each of which the user must have allowed.
+    /// Other programs can reach all that the user allows, whatever this says.
+    pub hosts: Vec<String>,
 }
 
 impl Command {

@@ -13,9 +13,17 @@ mod credentials;
 #[cfg(target_os = "linux")]
 mod fence;
 #[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "the other side uses the rest")]
+mod frame;
+#[cfg(target_os = "linux")]
 mod gate;
 #[cfg(target_os = "linux")]
 mod grants;
+// It is a program of its own, which the build script makes. Here it is only tested.
+#[cfg(all(test, target_os = "linux"))]
+mod guest;
+#[cfg(target_os = "linux")]
+mod machine;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
@@ -33,6 +41,8 @@ pub use fence::Fence;
 #[cfg(target_os = "linux")]
 pub use gate::Gate;
 pub use harness_types::{Command, Ended};
+#[cfg(target_os = "linux")]
+pub use machine::{MachineFile, MachineFiles, MicroVm};
 #[cfg(target_os = "linux")]
 pub use network::{Network, Outside};
 #[cfg(target_os = "linux")]

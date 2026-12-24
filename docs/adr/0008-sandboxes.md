@@ -1,11 +1,11 @@
 # 8. Sandboxes
 
-Date: 2026-12-23
+Date: 2026-12-24
 
 ## Status
 
 Accepted for the process sandbox (FR-6.1, FR-6.3, FR-6.5), safe paths (FR-6.2), the network gate
-(FR-6.6) and project trust (FR-6.7). Virtual machines follow in phase 4. Builds on [0001](0001-layering.md) and
+(FR-6.6), project trust (FR-6.7) and virtual machines (FR-6.4, without graphics cards). Builds on [0001](0001-layering.md) and
 [0005](0005-agent-core.md).
 
 ## Context
@@ -103,13 +103,58 @@ of one program, no more are sent or recorded.
 **The audit log is a chain of Ed25519 signatures.** Each covers its entry and the signature before
 it. The first one also covers all entries from before the log was signed.
 
+**The command says what it needs, and that decides the tier.** `untrusted` means a virtual machine and
+`gpu` a sandbox for graphics cards. There is exactly one tier for each command. If its sandbox is
+missing or broken, the command fails; it never moves to another tier. The check before each call covers
+only the process sandbox, because starting a machine for calls that need none would be slow. The
+audit log names the tier of each command. The trace has room for one per call, so it names the weakest
+that was used.
+
+**Untrusted programs get a virtual machine each,** run by Firecracker. A program would have to break
+out of the Linux kernel in the machine and then out of Firecracker. Firecracker's own `jailer` needs
+administrator rights, so Firecracker runs in bubblewrap instead, with our filter for system calls and
+its own. It sees `/dev/kvm`, its three files and a folder with sockets.
+
+**What a machine is made of has a checksum** in `machine-files.txt`: Firecracker, a Linux kernel and
+Ubuntu's minimal image. They are checked when they are first used and again whenever their times
+change. Rizy downloads nothing itself; `scripts/vm-files.sh` does. Its first program is part of Rizy.
+`src/guest.rs` uses only the standard library, and the build script compiles it without any
+libraries, because the machine has none when it starts.
+
+**The machine is distrusted.** It talks to Rizy through one socket that is closed to others before the
+program starts. Rizy limits the number and size of all messages and accepts them only in their order.
+Exit codes count only after the whole answer has arrived.
+
+**Files go in and out through the process sandbox,** as archives. `tar` sees there exactly what a
+trusted program with the same command would see. So there is one set of rules for private files, and an
+archive from a hostile machine can write only what was granted.
+
+**The gate works for machines too.** In the machine, its first program listens on `127.0.0.1` and passes
+connections on through the machine's socket.
+
 **Every program has a time limit,** two minutes if the caller sets none. When it is over, or when the
 call is cancelled, the whole sandbox is stopped.
 
 ## Consequences
 
-- **Not contained:** an attack on the kernel. This sandbox is for work that is trusted not to try
-  that. Untrusted work needs a virtual machine.
+- **Not contained by the process sandbox:** an attack on the kernel. It is for work that is trusted not
+  to try that. Whoever calls it has to mark everything else as `untrusted`; nothing finds that out.
+- **Programs with a graphics card do not run yet,** and the PRD's test for them is open.
+- Machines need x86-64 and `/dev/kvm`. Its group can start virtual machines, and the user has to join it.
+- The kernel comes from Firecracker's own tests. Nobody publishes a checksum for it, so ours is from
+  our first download. All three files can disappear from their servers, and then need new versions.
+  They also need new versions for security fixes, which nothing reminds us of.
+- Firecracker is tested by its makers with other host kernels than the one of WSL.
+- Two machines run at the same time; others wait. The wait does not count as the program's time.
+- On Linux, building Rizy needs the C library in its static form, `libc.a`. Debian and Ubuntu install it
+  with their C compiler; other systems have a package of its own for it.
+- Files for a machine are held in memory, at most 256 MB each way.
+- If Rizy is stopped or the call is cancelled while changes are copied back, only some of them may have arrived. If that fails, the
+  call fails and says so.
+- In a machine, a connection to the gate cannot be closed in one direction only. Usual HTTPS programs
+  do not do that.
+- The programs in the image are not those of the computer. Programs for chemistry need an image of their
+  own later.
 - Without cgroups, many processes together can use far more memory than the limit for one. Nothing
   records which of the two ways was used.
 - Without cgroups, the limit is on address space. Programs that reserve much more than they use, such
@@ -141,6 +186,9 @@ call is cancelled, the whole sandbox is stopped.
 - A Linux file system can be set to ignore case for single folders. That is not noticed.
 - No command reads the settings for credentials and the network yet. That comes with the interfaces in phase 7.
 - Each tool call costs one start of an empty sandbox.
-- The tests need bubblewrap and fail without it. Six are marked as ignored, because they need cgroups,
+- The tests of machines need `/dev/kvm`, which the hooks hide. They are marked as ignored, run in CI, and
+  must be run by hand after every change:
+  `cargo test -p harness-sandbox --test machine -- --include-ignored`.
+- The other tests need bubblewrap and fail without it. Six are marked as ignored, because they need cgroups,
   Windows or the internet, which the hooks or CI do not have. With `RIZY_TEST_CGROUPS=1` the others use cgroups too.
   Run them that way after every change to the sandbox: the hooks once missed a serious mistake there. They must be run by hand.
