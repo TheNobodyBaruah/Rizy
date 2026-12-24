@@ -38,7 +38,8 @@ pub enum BackendError {
 /// How a launch is doing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Nothing of it exists any more, or ever did. Only then may the job be started again.
+    /// Nothing of it exists any more, or ever did. Only then may the job be started again. This
+    /// is also the answer if the place itself was taken away; that is no failure of the job.
     Missing,
     /// It is being prepared or it runs.
     Running,
@@ -74,7 +75,9 @@ pub struct Look {
 
 /// A place where jobs run.
 ///
-/// It must check each input against its hash before the program starts, and must not run a job in
+/// It must pass the tests in `tests/parity.rs`. A long job reaches it in chunks, as one launch after
+/// the other, so it does not have to know about them. It must not start a launch beside a newer one
+/// of the same job. It must check each input against its hash before the program starts, and must not run a job in
 /// any other way than the job asks for. Futures can be dropped at any time.
 pub trait Backend: Send + Sync {
     /// Its name in the settings.

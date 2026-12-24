@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
 
+/// What the state between two chunks is called, in `out/` and then in `in/`.
+pub(crate) const CHECKPOINT: &str = "checkpoint";
+
+/// The most chunks of one job. All that is known of them is written again after each.
+const MOST_CHUNKS: u32 = 1000;
+
 /// How long a job may take in all if nobody says, waiting included.
 const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -35,7 +41,7 @@ pub struct Needs {
     pub memory: u64,
     /// The kind of graphics card, if it needs one.
     pub gpu: Option<String>,
-    /// How long the program may run.
+    /// How long the program may run. This counts for each chunk.
     pub time: Duration,
 }
 
@@ -45,6 +51,8 @@ pub struct Needs {
 /// outputs to `out/`. It should use only such relative paths: the folder is a different one each
 /// time. It has no network. It can be started again from the beginning, so nothing may depend on it
 /// running once.
+///
+/// Long work should be done in [`chunks`](Self::chunks), so that an interruption costs little.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSpec {
     /// Where its programs come from.
@@ -61,6 +69,12 @@ pub struct JobSpec {
     pub needs: Needs,
     /// Names in `out/` of the files to keep. The job fails if one is missing.
     pub outputs: Vec<String>,
+    /// If set, the program is run this many times, one after the other. `RIZY_CHUNKS` holds this
+    /// number and `RIZY_CHUNK` which one it is, from 1. Each has to leave its whole state in
+    /// `out/checkpoint`, and the next one finds that as `in/checkpoint`. It finds nothing else of
+    /// what earlier ones wrote. Outputs are kept for each chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<u32>,
     /// How sensitive it is. Proprietary data does not leave this computer.
     pub data_class: Option<DataClass>,
     /// Whether the program could be hostile, such as code from a stranger or a model.
@@ -82,6 +96,7 @@ impl JobSpec {
             env: BTreeMap::new(),
             needs,
             outputs: Vec::new(),
+            chunks: None,
             data_class: None,
             untrusted: false,
             expires_after: WEEK,
@@ -109,13 +124,40 @@ impl JobSpec {
         if self.needs.time.is_zero() {
             return Err("it needs a time limit".into());
         }
-        if self.expires_after < self.needs.time {
-            return Err("it expires before its time limit is over".into());
+        if let Some(chunks) = self.chunks {
+            if !(1..=MOST_CHUNKS).contains(&chunks) {
+                return Err(format!(
+                    "it can have 1 to {MOST_CHUNKS} chunks, not {chunks}"
+                ));
+            }
+            let mut names = self.inputs.keys().chain(&self.outputs);
+            if names.any(|name| name.split('/').next() == Some(CHECKPOINT)) {
+                return Err(format!(
+                    "it has chunks, so no input or output of its own can be called {CHECKPOINT}"
+                ));
+            }
+        }
+        if self.expires_after < self.needs.time.saturating_mul(self.chunks.unwrap_or(1)) {
+            return Err("it expires before its time limit is over, counting all chunks".into());
         }
         let mut texts = self.args.iter().chain(self.env.values());
         if texts.any(|text| secrets::find(text).is_some()) {
             return Err("its arguments or variables hold a real credential".into());
         }
         Ok(())
+    }
+
+    /// The job that does the chunk after so many others. Backends need to know nothing of chunks.
+    pub(crate) fn chunk(&self, finished: u32, checkpoint: Option<ContentHash>) -> Self {
+        let mut spec = self.clone();
+        if let Some(chunks) = spec.chunks.take() {
+            let number = finished.saturating_add(1);
+            spec.env.insert("RIZY_CHUNK".into(), number.to_string());
+            spec.env.insert("RIZY_CHUNKS".into(), chunks.to_string());
+            spec.outputs.push(CHECKPOINT.into());
+            let checkpoint = checkpoint.map(|hash| (CHECKPOINT.into(), hash));
+            spec.inputs.extend(checkpoint);
+        }
+        spec
     }
 }
